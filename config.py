@@ -1,15 +1,11 @@
 """
 FaceTrack-ML-Model Configuration
 ================================
-Central place for all important settings.
 """
 
 from pathlib import Path
-from typing import Tuple
+from typing import Tuple, Optional
 
-# ---------------------------------------------------------------------------
-# Project paths
-# ---------------------------------------------------------------------------
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 WIDER_FACE_ROOT = PROJECT_ROOT / "datasets" / "original" / "WIDER_FACE"
@@ -22,35 +18,39 @@ PROCESSED_DIR = PROJECT_ROOT / "datasets" / "processed"
 PROCESSED_TRAIN_JSON = PROCESSED_DIR / "train_annotations.json"
 PROCESSED_VAL_JSON = PROCESSED_DIR / "val_annotations.json"
 
-# ---------------------------------------------------------------------------
-# Image & model geometry (limited hardware)
-# ---------------------------------------------------------------------------
+CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
+BEST_MODEL_DIR = CHECKPOINT_DIR / "best_model"
+LATEST_MODEL_DIR = CHECKPOINT_DIR / "latest_model"
+RESULTS_DIR = PROJECT_ROOT / "results"
+TRAINING_HISTORY_DIR = RESULTS_DIR / "training_history"
+EVALUATION_DIR = RESULTS_DIR / "evaluation"
+SAMPLE_PREDICTIONS_DIR = EVALUATION_DIR / "sample_predictions"
+
 INPUT_SIZE: int = 320
 GRID_SIZE: int = 10
 NUM_GRID_CELLS: int = GRID_SIZE * GRID_SIZE
 MAX_FACES_PER_IMAGE: int = 20
 
-# ---------------------------------------------------------------------------
-# Training hyper-parameters (small-scale)
-# ---------------------------------------------------------------------------
-BATCH_SIZE: int = 4
+BATCH_SIZE: int = 2
 NUM_EPOCHS: int = 5
 LEARNING_RATE: float = 1e-3
 NUM_WORKERS: int = 2
 
-TRAIN_SUBSET_SIZE: int | None = 200
-VAL_SUBSET_SIZE: int | None = 50
+TRAIN_SUBSET_SIZE: Optional[int] = 200
+VAL_SUBSET_SIZE: Optional[int] = 200
 
-# ---------------------------------------------------------------------------
-# Detection thresholds
-# ---------------------------------------------------------------------------
+EARLY_STOPPING_PATIENCE: int = 5
+REDUCE_LR_PATIENCE: int = 3
+REDUCE_LR_FACTOR: float = 0.5
+MIN_LEARNING_RATE: float = 1e-6
+
 CONFIDENCE_THRESHOLD: float = 0.3
 NMS_IOU_THRESHOLD: float = 0.45
 MAX_DETECTIONS_PER_IMAGE: int = 50
 
-# ---------------------------------------------------------------------------
-# Augmentation
-# ---------------------------------------------------------------------------
+IOU_EVALUATION_THRESHOLD: float = 0.5
+IOU_THRESHOLDS_AP: tuple = (0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95)
+
 AUG_HORIZONTAL_FLIP_PROB: float = 0.5
 AUG_BRIGHTNESS_MAX_DELTA: float = 0.2
 AUG_CONTRAST_LOWER: float = 0.8
@@ -61,3 +61,17 @@ SEED: int = 42
 
 def get_input_shape() -> Tuple[int, int, int]:
     return (INPUT_SIZE, INPUT_SIZE, 3)
+
+
+def ensure_dirs() -> None:
+    for d in (
+        CHECKPOINT_DIR,
+        BEST_MODEL_DIR,
+        LATEST_MODEL_DIR,
+        RESULTS_DIR,
+        TRAINING_HISTORY_DIR,
+        EVALUATION_DIR,
+        SAMPLE_PREDICTIONS_DIR,
+        PROCESSED_DIR,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
