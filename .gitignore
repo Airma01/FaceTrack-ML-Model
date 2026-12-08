@@ -1,0 +1,21 @@
+# Python virtual environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# WIDER FACE original datasets
+datasets/original/WIDER_FACE/WIDER_train/
+datasets/original/WIDER_FACE/WIDER_val/
+
+# Processed datasets
+datasets/processed/
+
+# Model checkpoints
+checkpoints/
+
+# Training results
+results/
+
+# Jupyter
+.ipynb_checkpoints/
