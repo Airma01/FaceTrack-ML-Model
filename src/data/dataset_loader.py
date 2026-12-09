@@ -26,10 +26,14 @@ def _load_json(path: Path) -> List[Dict[str, Any]]:
 
 
 def _make_targets(boxes: List[List[float]], max_faces: int) -> np.ndarray:
+    if len(boxes) > max_faces:
+        raise ValueError(
+            f"Target padding capacity ({max_faces}) is smaller than the "
+            f"annotation count ({len(boxes)}); refusing to drop faces."
+        )
     targets = np.zeros((max_faces, 5), dtype=np.float32)
-    n = min(len(boxes), max_faces)
-    for i in range(n):
-        x, y, w, h = boxes[i]
+    for i, box in enumerate(boxes):
+        x, y, w, h = box
         if w > 0 and h > 0:
             targets[i, 0] = 1.0
             targets[i, 1:5] = [x, y, w, h]
@@ -57,8 +61,25 @@ class FaceDetectionDataset:
         self.samples = _load_json(json_path)
         if subset_size is not None and subset_size < len(self.samples):
             self.samples = self.samples[:subset_size]
+        self.max_faces_per_image = max(
+            config.MAX_FACES_PER_IMAGE,
+            max((len(sample.get("boxes", [])) for sample in self.samples), default=0),
+        )
+        self.images_over_configured_face_capacity = sum(
+            len(sample.get("boxes", [])) > config.MAX_FACES_PER_IMAGE
+            for sample in self.samples
+        )
+        self.annotations_over_configured_face_capacity = sum(
+            max(0, len(sample.get("boxes", [])) - config.MAX_FACES_PER_IMAGE)
+            for sample in self.samples
+        )
 
-        logger.info("Loaded %d samples from %s (training=%s)", len(self.samples), json_path.name, training)
+        logger.info(
+            "Loaded %d samples from %s (training=%s; max faces=%d; "
+            "%d images exceed configured padding capacity, all retained)",
+            len(self.samples), json_path.name, training, self.max_faces_per_image,
+            self.images_over_configured_face_capacity,
+        )
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -70,7 +91,7 @@ class FaceDetectionDataset:
         img = load_image(img_path)
         if img is None:
             img = np.zeros((config.INPUT_SIZE, config.INPUT_SIZE, 3), dtype=np.float32)
-            targets = np.zeros((config.MAX_FACES_PER_IMAGE, 5), dtype=np.float32)
+            targets = np.zeros((self.max_faces_per_image, 5), dtype=np.float32)
             return img, targets
 
         boxes = [BoundingBox(x=b[0], y=b[1], w=b[2], h=b[3]) for b in sample["boxes"]]
@@ -78,7 +99,7 @@ class FaceDetectionDataset:
         normalized = normalize_image(resized)
 
         box_lists = [b.to_list() for b in scaled_boxes]
-        targets = _make_targets(box_lists, config.MAX_FACES_PER_IMAGE)
+        targets = _make_targets(box_lists, self.max_faces_per_image)
         return normalized.astype(np.float32), targets
 
     def _py_load(self, index: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
@@ -88,7 +109,7 @@ class FaceDetectionDataset:
             Tout=[tf.float32, tf.float32],
         )
         image.set_shape([config.INPUT_SIZE, config.INPUT_SIZE, 3])
-        targets.set_shape([config.MAX_FACES_PER_IMAGE, 5])
+        targets.set_shape([self.max_faces_per_image, 5])
         return image, targets
 
     def build(self, batch_size: int = config.BATCH_SIZE, shuffle: bool = True, augment: bool = True) -> tf.data.Dataset:

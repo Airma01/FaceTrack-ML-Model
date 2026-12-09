@@ -11,7 +11,7 @@ Also contains:
 
 from __future__ import annotations
 
-from typing import Tuple, List, Optional
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import tensorflow as tf
@@ -44,29 +44,40 @@ def encode_boxes_to_grid(
     boxes: np.ndarray,
     grid_size: int = config.GRID_SIZE,
     input_size: int = config.INPUT_SIZE,
-) -> np.ndarray:
+    return_collision_count: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, int]]:
     """
     Convert absolute boxes (N, 4) = [x, y, w, h]
     into a dense grid target of shape (grid_size, grid_size, 5).
 
     Assignment: cell containing face center is positive; largest face wins on collision.
+    There is one prediction per cell, so each additional face assigned to an
+    occupied cell is unrepresentable and is counted as a collision drop.
 
     Encoding:
         tx = (center_x / cell_w) - cell_col
         ty = (center_y / cell_h) - cell_row
-        tw = log(w / input_size + 1e-6)
-        th = log(h / input_size + 1e-6)
+        tw = log(w / input_size)
+        th = log(h / input_size)
     """
     cell_w = input_size / grid_size
     cell_h = input_size / grid_size
 
     target = np.zeros((grid_size, grid_size, 5), dtype=np.float32)
     area_map = np.zeros((grid_size, grid_size), dtype=np.float32)
+    collision_drops = 0
 
     for box in boxes:
         x, y, w, h = box
-        if w <= 0 or h <= 0:
+        if not np.all(np.isfinite(box)) or w <= 0 or h <= 0:
             continue
+        x1 = float(np.clip(x, 0.0, input_size))
+        y1 = float(np.clip(y, 0.0, input_size))
+        x2 = float(np.clip(x + w, 0.0, input_size))
+        y2 = float(np.clip(y + h, 0.0, input_size))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        x, y, w, h = x1, y1, x2 - x1, y2 - y1
         cx = x + w / 2.0
         cy = y + h / 2.0
 
@@ -76,13 +87,18 @@ def encode_boxes_to_grid(
         row = np.clip(row, 0, grid_size - 1)
 
         area = w * h
+        if target[row, col, 0] > 0.5:
+            collision_drops += 1
+            if area <= area_map[row, col]:
+                continue
+
         if area < area_map[row, col]:
             continue
 
         tx = (cx / cell_w) - col
         ty = (cy / cell_h) - row
-        tw = np.log(w / input_size + 1e-6)
-        th = np.log(h / input_size + 1e-6)
+        tw = np.log(w / input_size)
+        th = np.log(h / input_size)
 
         target[row, col, 0] = 1.0
         target[row, col, 1] = tx
@@ -91,6 +107,8 @@ def encode_boxes_to_grid(
         target[row, col, 4] = th
         area_map[row, col] = area
 
+    if return_collision_count:
+        return target, collision_drops
     return target
 
 
@@ -98,17 +116,33 @@ def batch_encode_targets(
     batch_boxes: np.ndarray,
     grid_size: int = config.GRID_SIZE,
     input_size: int = config.INPUT_SIZE,
-) -> np.ndarray:
+    return_stats: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, dict]]:
     """
     batch_boxes : (B, MAX_FACES, 4) absolute [x,y,w,h]
     returns     : (B, grid, grid, 5)
     """
     B = batch_boxes.shape[0]
     out = np.zeros((B, grid_size, grid_size, 5), dtype=np.float32)
+    collision_drops = 0
     for i in range(B):
-        valid = batch_boxes[i, :, 2] > 0
+        valid = (
+            np.isfinite(batch_boxes[i]).all(axis=-1)
+            & (batch_boxes[i, :, 2] > 0)
+            & (batch_boxes[i, :, 3] > 0)
+        )
         boxes = batch_boxes[i, valid]
-        out[i] = encode_boxes_to_grid(boxes, grid_size, input_size)
+        out[i], dropped = encode_boxes_to_grid(
+            boxes, grid_size, input_size, return_collision_count=True
+        )
+        collision_drops += dropped
+    if return_stats:
+        positive_cells = int(np.count_nonzero(out[..., 0] > 0.5))
+        return out, {
+            "positive_grid_cells": positive_cells,
+            "negative_grid_cells": int(B * grid_size * grid_size - positive_cells),
+            "face_annotations_dropped_due_to_grid_collisions": collision_drops,
+        }
     return out
 
 
@@ -145,9 +179,10 @@ def decode_predictions(
                 if conf < conf_threshold:
                     continue
                 tx, ty, tw, th = [float(v) for v in preds[b, row, col, 1:5]]
-                # Clamp tw/th to avoid absurd sizes from untrained weights
-                tw = float(np.clip(tw, -5.0, 2.0))
-                th = float(np.clip(th, -5.0, 2.0))
+                # Bound exponentiation for numeric safety without clipping valid
+                # training targets (which can encode faces smaller than 2 px).
+                tw = float(np.clip(tw, -20.0, 20.0))
+                th = float(np.clip(th, -20.0, 20.0))
                 cx = (col + tx) * cell_w
                 cy = (row + ty) * cell_h
                 w = float(np.exp(tw) * input_size)
@@ -161,7 +196,7 @@ def decode_predictions(
                 y1 = min(max(0.0, y), float(input_size))
                 w_c = max(0.0, x2 - x1)
                 h_c = max(0.0, y2 - y1)
-                if w_c < 1.0 or h_c < 1.0:
+                if w_c <= 0.0 or h_c <= 0.0:
                     continue
                 boxes.append([x1, y1, w_c, h_c, conf])
         results.append(
@@ -186,7 +221,12 @@ def nms(
     y2 = boxes[:, 1] + boxes[:, 3]
     scores = boxes[:, 4]
 
-    order = scores.argsort()[::-1]
+    if max_detections <= 0:
+        return boxes[:0]
+    if not np.isfinite(boxes).all():
+        raise ValueError("NMS input boxes and scores must be finite.")
+
+    order = np.argsort(-scores, kind="stable")
     keep = []
 
     while order.size > 0 and len(keep) < max_detections:

@@ -7,7 +7,7 @@ Single class: FACE.
 
 from __future__ import annotations
 
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict
 import numpy as np
 
 
@@ -94,17 +94,25 @@ def compute_average_precision(
     iou_threshold: float = 0.5,
 ) -> Tuple[float, np.ndarray, np.ndarray]:
     """Continuous area-under-PR-curve AP."""
+    if len(all_pred_boxes) != len(all_gt_boxes):
+        raise ValueError(
+            "Predictions and ground truth must contain the same number of images."
+        )
+
     records = []
     n_gt_total = 0
     for img_idx, (preds, gts) in enumerate(zip(all_pred_boxes, all_gt_boxes)):
         n_gt_total += len(gts)
         for p_idx in range(len(preds)):
-            records.append((float(preds[p_idx, 4]), img_idx, p_idx))
+            confidence = float(preds[p_idx, 4])
+            if not np.isfinite(confidence):
+                raise ValueError("Prediction confidence scores must be finite.")
+            records.append((confidence, img_idx, p_idx))
 
     if n_gt_total == 0:
         return 0.0, np.array([0.0]), np.array([0.0])
 
-    records.sort(key=lambda r: -r[0])
+    records.sort(key=lambda r: (-r[0], r[1], r[2]))
 
     gt_matched = [np.zeros(len(gts), dtype=bool) for gts in all_gt_boxes]
     tps = []

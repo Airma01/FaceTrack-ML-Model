@@ -65,10 +65,12 @@ def preprocess_single(
 
 
 def boxes_to_array(boxes: List[BoundingBox], max_faces: int) -> np.ndarray:
-    arr = np.zeros((max_faces, 4), dtype=np.float32)
-    n = min(len(boxes), max_faces)
     if len(boxes) > max_faces:
-        boxes = sorted(boxes, key=lambda b: b.area, reverse=True)
-    for i in range(n):
-        arr[i] = boxes[i].to_list()
+        raise ValueError(
+            f"Box array capacity ({max_faces}) is smaller than the annotation "
+            f"count ({len(boxes)}); refusing to drop faces."
+        )
+    arr = np.zeros((max_faces, 4), dtype=np.float32)
+    for i, box in enumerate(boxes):
+        arr[i] = box.to_list()
     return arr

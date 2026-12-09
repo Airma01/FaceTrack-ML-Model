@@ -59,6 +59,8 @@ def process_split(
 
     processed: List[Dict[str, Any]] = []
     skipped = 0
+    images_over_face_capacity = 0
+    annotations_over_face_capacity = 0
 
     for ann in tqdm(annotations, desc=f"Processing {annot_path.stem}"):
         img_path = images_root / ann.image_path
@@ -71,7 +73,8 @@ def process_split(
         _, scaled_boxes = resize_with_boxes(img, ann.boxes, target_size)
 
         if len(scaled_boxes) > max_faces:
-            scaled_boxes = sorted(scaled_boxes, key=lambda b: b.area, reverse=True)[:max_faces]
+            images_over_face_capacity += 1
+            annotations_over_face_capacity += len(scaled_boxes) - max_faces
 
         sample = annotation_to_dict(ann, scaled_boxes, target_size)
         processed.append(sample)
@@ -80,7 +83,12 @@ def process_split(
     with open(output_json, "w", encoding="utf-8") as f:
         json.dump(processed, f, indent=2)
 
-    logger.info("Wrote %d samples to %s (skipped %d missing images)", len(processed), output_json, skipped)
+    logger.info(
+        "Wrote %d samples to %s (skipped %d missing images; retained all faces; "
+        "%d images / %d faces exceed the configured padding capacity of %d)",
+        len(processed), output_json, skipped, images_over_face_capacity,
+        annotations_over_face_capacity, max_faces,
+    )
     return len(processed)
 
 

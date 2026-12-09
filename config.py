@@ -19,16 +19,22 @@ PROCESSED_TRAIN_JSON = PROCESSED_DIR / "train_annotations.json"
 PROCESSED_VAL_JSON = PROCESSED_DIR / "val_annotations.json"
 
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
-BEST_MODEL_DIR = CHECKPOINT_DIR / "best_model"
-LATEST_MODEL_DIR = CHECKPOINT_DIR / "latest_model"
+CORRECTED_CHECKPOINT_DIR = CHECKPOINT_DIR / "corrected"
+BEST_MODEL_DIR = CORRECTED_CHECKPOINT_DIR / "best_model"
+LATEST_MODEL_DIR = CORRECTED_CHECKPOINT_DIR / "latest_model"
+LEGACY_BEST_MODEL_DIR = CHECKPOINT_DIR / "best_model"
+LEGACY_LATEST_MODEL_DIR = CHECKPOINT_DIR / "latest_model"
 RESULTS_DIR = PROJECT_ROOT / "results"
 TRAINING_HISTORY_DIR = RESULTS_DIR / "training_history"
 EVALUATION_DIR = RESULTS_DIR / "evaluation"
 SAMPLE_PREDICTIONS_DIR = EVALUATION_DIR / "sample_predictions"
+CORRECTED_EVALUATION_DIR = EVALUATION_DIR / "corrected"
+CORRECTED_SAMPLE_PREDICTIONS_DIR = CORRECTED_EVALUATION_DIR / "sample_predictions"
 
 INPUT_SIZE: int = 320
 GRID_SIZE: int = 10
 NUM_GRID_CELLS: int = GRID_SIZE * GRID_SIZE
+# Minimum annotation padding only; it is not an annotation truncation limit.
 MAX_FACES_PER_IMAGE: int = 20
 
 BATCH_SIZE: int = 2
@@ -66,12 +72,15 @@ def get_input_shape() -> Tuple[int, int, int]:
 def ensure_dirs() -> None:
     for d in (
         CHECKPOINT_DIR,
+        CORRECTED_CHECKPOINT_DIR,
         BEST_MODEL_DIR,
         LATEST_MODEL_DIR,
         RESULTS_DIR,
         TRAINING_HISTORY_DIR,
         EVALUATION_DIR,
         SAMPLE_PREDICTIONS_DIR,
+        CORRECTED_EVALUATION_DIR,
+        CORRECTED_SAMPLE_PREDICTIONS_DIR,
         PROCESSED_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)

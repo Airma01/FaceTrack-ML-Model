@@ -22,7 +22,7 @@ import cv2
 
 import config
 from src.data.dataset_loader import FaceDetectionDataset
-from src.models.face_detector import decode_predictions, nms
+from src.models.face_detector import batch_encode_targets, decode_predictions, nms
 from src.evaluation.metrics import (
     match_predictions,
     compute_precision_recall_f1,
@@ -38,16 +38,28 @@ logging.basicConfig(
 logger = logging.getLogger("evaluate")
 
 
-def load_best_model(checkpoint: Optional[Path] = None) -> tf.keras.Model:
-    path = checkpoint or (config.BEST_MODEL_DIR / "best.keras")
-    if not path.is_file():
-        path = config.LATEST_MODEL_DIR / "latest.keras"
-    if not path.is_file():
+def resolve_checkpoint(checkpoint: Optional[Path] = None) -> Path:
+    candidates = (
+        [checkpoint]
+        if checkpoint is not None
+        else [
+            config.BEST_MODEL_DIR / "best.keras",
+            config.LATEST_MODEL_DIR / "latest.keras",
+            config.LEGACY_BEST_MODEL_DIR / "best.keras",
+            config.LEGACY_LATEST_MODEL_DIR / "latest.keras",
+        ]
+    )
+    path = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if path is None:
         raise FileNotFoundError(
-            f"No checkpoint found at {config.BEST_MODEL_DIR / 'best.keras'} "
-            f"or {config.LATEST_MODEL_DIR / 'latest.keras'}.\n"
+            "No checkpoint found in the corrected or legacy checkpoint directories.\n"
             "Train the model first:  python -m src.training.train"
         )
+    return path
+
+
+def load_best_model(checkpoint: Optional[Path] = None) -> tf.keras.Model:
+    path = resolve_checkpoint(checkpoint)
     custom = {"DetectionLoss": DetectionLoss}
     model = tf.keras.models.load_model(str(path), custom_objects=custom, compile=False)
     logger.info("Loaded checkpoint: %s", path)
@@ -60,20 +72,34 @@ def run_inference(
     conf_threshold: float = config.CONFIDENCE_THRESHOLD,
     nms_threshold: float = config.NMS_IOU_THRESHOLD,
     batch_size: int = config.BATCH_SIZE,
-) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray]]:
+) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray], Dict[str, Any]]:
     ds = dataset.build(batch_size=batch_size, shuffle=False, augment=False)
 
     all_preds: List[np.ndarray] = []
     all_gts: List[np.ndarray] = []
     all_images: List[np.ndarray] = []
+    objectness_logits: List[np.ndarray] = []
+    confidences: List[np.ndarray] = []
+    predicted_widths: List[np.ndarray] = []
+    predicted_heights: List[np.ndarray] = []
+    ground_truth_widths: List[np.ndarray] = []
+    ground_truth_heights: List[np.ndarray] = []
+    total_valid_decoded = 0
+    total_above_confidence_before_nms = 0
+    total_after_nms = 0
+    positive_grid_cells = 0
+    negative_grid_cells = 0
+    collision_drops = 0
 
     first_batch = True
     for images, targets in ds:
         preds_raw = model.predict(images, verbose=0)
+        obj = preds_raw[..., 0]
+        confs = 1.0 / (1.0 + np.exp(-np.clip(obj, -50, 50)))
+        objectness_logits.append(obj.reshape(-1))
+        confidences.append(confs.reshape(-1))
 
         if first_batch:
-            obj = preds_raw[..., 0]
-            confs = 1.0 / (1.0 + np.exp(-np.clip(obj, -50, 50)))
             logger.info(
                 "Raw objectness logits: min=%.4f max=%.4f mean=%.4f",
                 float(obj.min()), float(obj.max()), float(obj.mean()),
@@ -86,44 +112,127 @@ def run_inference(
                 "Cells above conf=%.2f: %d / %d",
                 conf_threshold, int((confs >= conf_threshold).sum()), confs.size,
             )
-            mean_w = float(np.exp(float(np.clip(preds_raw[..., 3].mean(), -5, 2))) * config.INPUT_SIZE)
-            mean_h = float(np.exp(float(np.clip(preds_raw[..., 4].mean(), -5, 2))) * config.INPUT_SIZE)
+            mean_w = float(
+                np.exp(float(np.clip(preds_raw[..., 3].mean(), -20, 20)))
+                * config.INPUT_SIZE
+            )
+            mean_h = float(
+                np.exp(float(np.clip(preds_raw[..., 4].mean(), -20, 20)))
+                * config.INPUT_SIZE
+            )
             logger.info(
                 "Mean decoded box size from raw tw/th: w≈%.1f h≈%.1f (image=%d)",
                 mean_w, mean_h, config.INPUT_SIZE,
             )
             first_batch = False
 
-        decoded = decode_predictions(preds_raw, conf_threshold=conf_threshold)
+        # AP uses every decoded cell (after NMS/max-detection handling), not
+        # detections removed by the display/operating confidence threshold.
+        decoded = decode_predictions(preds_raw, conf_threshold=0.0)
 
         imgs_np = images.numpy()
         tgts_np = targets.numpy()
+        _, target_stats = batch_encode_targets(
+            tgts_np[..., 1:5], return_stats=True
+        )
+        positive_grid_cells += target_stats["positive_grid_cells"]
+        negative_grid_cells += target_stats["negative_grid_cells"]
+        collision_drops += target_stats[
+            "face_annotations_dropped_due_to_grid_collisions"
+        ]
 
         for b in range(imgs_np.shape[0]):
-            boxes = nms(decoded[b], iou_threshold=nms_threshold)
+            boxes_before_nms = decoded[b]
+            total_valid_decoded += len(boxes_before_nms)
+            total_above_confidence_before_nms += int(
+                np.count_nonzero(boxes_before_nms[:, 4] >= conf_threshold)
+            )
+            if len(boxes_before_nms):
+                predicted_widths.append(boxes_before_nms[:, 2])
+                predicted_heights.append(boxes_before_nms[:, 3])
+            boxes = nms(boxes_before_nms, iou_threshold=nms_threshold)
+            total_after_nms += len(boxes)
             all_preds.append(boxes)
 
             gt = tgts_np[b]
             valid = gt[:, 0] > 0.5
             gt_boxes = gt[valid, 1:5]
             all_gts.append(gt_boxes)
+            if len(gt_boxes):
+                ground_truth_widths.append(gt_boxes[:, 2])
+                ground_truth_heights.append(gt_boxes[:, 3])
 
             img_u8 = (np.clip(imgs_np[b], 0, 1) * 255).astype(np.uint8)
             all_images.append(img_u8)
 
-    return all_preds, all_gts, all_images
+    def distribution(parts: List[np.ndarray]) -> Dict[str, Any]:
+        values = np.concatenate(parts) if parts else np.zeros((0,), dtype=np.float32)
+        if not values.size:
+            return {"count": 0}
+        return {
+            "count": int(values.size),
+            "min": float(np.min(values)),
+            "p10": float(np.percentile(values, 10)),
+            "median": float(np.median(values)),
+            "mean": float(np.mean(values)),
+            "p90": float(np.percentile(values, 90)),
+            "max": float(np.max(values)),
+        }
+
+    confidence_values = (
+        np.concatenate(confidences) if confidences else np.zeros((0,), dtype=np.float32)
+    )
+    diagnostics = {
+        "positive_grid_cells": positive_grid_cells,
+        "negative_grid_cells": negative_grid_cells,
+        "face_annotations_dropped_due_to_grid_collisions": collision_drops,
+        "face_annotations_dropped_due_to_max_faces": 0,
+        "images_over_configured_face_capacity":
+            dataset.images_over_configured_face_capacity,
+        "annotations_over_configured_face_capacity":
+            dataset.annotations_over_configured_face_capacity,
+        "objectness_logits": distribution(objectness_logits),
+        "confidence_after_sigmoid": distribution(confidences),
+        "cells_at_or_above_confidence_threshold": int(
+            np.count_nonzero(confidence_values >= conf_threshold)
+        ),
+        "confidence_threshold": conf_threshold,
+        "predicted_box_widths_before_nms_pixels": distribution(predicted_widths),
+        "predicted_box_heights_before_nms_pixels": distribution(predicted_heights),
+        "ground_truth_box_widths_pixels": distribution(ground_truth_widths),
+        "ground_truth_box_heights_pixels": distribution(ground_truth_heights),
+        "valid_decoded_boxes_before_nms": total_valid_decoded,
+        "valid_decoded_boxes_above_confidence_before_nms":
+            total_above_confidence_before_nms,
+        "detections_after_nms_and_max_limit": total_after_nms,
+        "max_detections_per_image": config.MAX_DETECTIONS_PER_IMAGE,
+    }
+    return all_preds, all_gts, all_images, diagnostics
 
 
 def compute_metrics(
     all_preds: List[np.ndarray],
     all_gts: List[np.ndarray],
     iou_threshold: float = config.IOU_EVALUATION_THRESHOLD,
+    confidence_threshold: Optional[float] = None,
 ):
+    if len(all_preds) != len(all_gts):
+        raise ValueError(
+            "Predictions and ground truth must contain the same number of images."
+        )
     total_tp = total_fp = total_fn = 0
     all_matched_ious: List[float] = []
+    operating_point_preds = []
 
     for preds, gts in zip(all_preds, all_gts):
-        tp, fp, fn, ious = match_predictions(preds, gts, iou_threshold=iou_threshold)
+        if confidence_threshold is None:
+            operating_preds = preds
+        else:
+            operating_preds = preds[preds[:, 4] >= confidence_threshold]
+        operating_point_preds.append(operating_preds)
+        tp, fp, fn, ious = match_predictions(
+            operating_preds, gts, iou_threshold=iou_threshold
+        )
         total_tp += tp
         total_fp += fp
         total_fn += fn
@@ -140,7 +249,8 @@ def compute_metrics(
     report = {
         "num_images": len(all_gts),
         "num_ground_truth_faces": sum(len(g) for g in all_gts),
-        "num_predicted_faces": sum(len(p) for p in all_preds),
+        "num_predicted_faces": sum(len(p) for p in operating_point_preds),
+        "num_detections_used_for_ap": sum(len(p) for p in all_preds),
         "true_positives": total_tp,
         "false_positives": total_fp,
         "false_negatives": total_fn,
@@ -150,7 +260,7 @@ def compute_metrics(
         "AP50": ap50,
         "AP50:95": ap_range.get("AP50:95", 0.0),
         "mean_iou_matched": mean_iou,
-        "confidence_threshold": config.CONFIDENCE_THRESHOLD,
+        "confidence_threshold": confidence_threshold,
         "nms_iou_threshold": config.NMS_IOU_THRESHOLD,
         "iou_evaluation_threshold": iou_threshold,
         "evaluation_date": datetime.now(timezone.utc).isoformat(),
@@ -224,7 +334,8 @@ def evaluate(
     logger.info("FaceTrack Stage 5 – Evaluation")
     logger.info("=" * 60)
 
-    model = load_best_model(checkpoint)
+    checkpoint_used = resolve_checkpoint(checkpoint)
+    model = load_best_model(checkpoint_used)
 
     val_data = FaceDetectionDataset(
         json_path=config.PROCESSED_VAL_JSON,
@@ -234,7 +345,7 @@ def evaluate(
     )
 
     logger.info("Running inference on %d validation images ...", len(val_data))
-    all_preds, all_gts, all_images = run_inference(
+    all_preds, all_gts, all_images, diagnostics = run_inference(
         model, val_data,
         conf_threshold=conf_threshold,
         nms_threshold=nms_threshold,
@@ -242,18 +353,23 @@ def evaluate(
     )
 
     report, prec_curve, rec_curve = compute_metrics(
-        all_preds, all_gts, iou_threshold=config.IOU_EVALUATION_THRESHOLD
+        all_preds,
+        all_gts,
+        iou_threshold=config.IOU_EVALUATION_THRESHOLD,
+        confidence_threshold=conf_threshold,
     )
+    report["diagnostics"] = diagnostics
+    report["checkpoint"] = str(checkpoint_used)
     report["confidence_threshold"] = conf_threshold
     report["nms_iou_threshold"] = nms_threshold
 
-    report_path = config.EVALUATION_DIR / "evaluation_report.json"
+    report_path = config.CORRECTED_EVALUATION_DIR / "evaluation_report.json"
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     logger.info("Saved evaluation report → %s", report_path)
 
     import csv
-    csv_path = config.EVALUATION_DIR / "metrics.csv"
+    csv_path = config.CORRECTED_EVALUATION_DIR / "metrics.csv"
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["metric", "value"])
@@ -263,13 +379,16 @@ def evaluate(
 
     plot_pr_curve(
         prec_curve, rec_curve,
-        config.EVALUATION_DIR / "precision_recall_curve.png",
+        config.CORRECTED_EVALUATION_DIR / "precision_recall_curve.png",
         report["AP50"],
     )
 
+    display_preds = [
+        preds[preds[:, 4] >= conf_threshold] for preds in all_preds
+    ]
     save_sample_predictions(
-        all_images, all_preds, all_gts,
-        config.SAMPLE_PREDICTIONS_DIR,
+        all_images, display_preds, all_gts,
+        config.CORRECTED_SAMPLE_PREDICTIONS_DIR,
         max_samples=12,
     )
 
