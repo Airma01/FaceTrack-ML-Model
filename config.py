@@ -37,13 +37,13 @@ NUM_GRID_CELLS: int = GRID_SIZE * GRID_SIZE
 # Minimum annotation padding only; it is not an annotation truncation limit.
 MAX_FACES_PER_IMAGE: int = 20
 
-BATCH_SIZE: int = 2
-NUM_EPOCHS: int = 5
+BATCH_SIZE: int = 8
+NUM_EPOCHS: int = 50
 LEARNING_RATE: float = 1e-3
 NUM_WORKERS: int = 2
 
-TRAIN_SUBSET_SIZE: Optional[int] = 200
-VAL_SUBSET_SIZE: Optional[int] = 200
+TRAIN_SUBSET_SIZE: Optional[int] = 2000
+VAL_SUBSET_SIZE: Optional[int] = 2000
 
 EARLY_STOPPING_PATIENCE: int = 15          # increased from 5 so it doesn't stop so fast
 REDUCE_LR_PATIENCE: int = 3
