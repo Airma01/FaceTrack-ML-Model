@@ -45,7 +45,7 @@ NUM_WORKERS: int = 2
 TRAIN_SUBSET_SIZE: Optional[int] = 200
 VAL_SUBSET_SIZE: Optional[int] = 200
 
-EARLY_STOPPING_PATIENCE: int = 5
+EARLY_STOPPING_PATIENCE: int = 15          # increased from 5 so it doesn't stop so fast
 REDUCE_LR_PATIENCE: int = 3
 REDUCE_LR_FACTOR: float = 0.5
 MIN_LEARNING_RATE: float = 1e-6

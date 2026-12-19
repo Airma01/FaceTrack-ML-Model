@@ -5,6 +5,7 @@ WIDER FACE Annotation Parser
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -30,7 +31,9 @@ class BoundingBox:
         return max(0.0, self.w) * max(0.0, self.h)
 
     def is_valid(self, img_w: Optional[int] = None, img_h: Optional[int] = None) -> bool:
-        if self.invalid == 1:
+        if self.invalid != 0:
+            return False
+        if not all(math.isfinite(value) for value in (self.x, self.y, self.w, self.h)):
             return False
         if self.w <= 0 or self.h <= 0:
             return False

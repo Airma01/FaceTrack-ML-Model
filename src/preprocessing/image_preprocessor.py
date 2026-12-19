@@ -22,6 +22,40 @@ def load_image(path: Path) -> Optional[np.ndarray]:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
+def resize_image(image: np.ndarray, target_size: int) -> np.ndarray:
+    if target_size <= 0:
+        raise ValueError("target_size must be positive")
+    if image.ndim < 2 or image.shape[0] == 0 or image.shape[1] == 0:
+        raise ValueError("Invalid image dimensions")
+    return cv2.resize(
+        image, (target_size, target_size), interpolation=cv2.INTER_LINEAR
+    )
+
+
+def scale_boxes(
+    boxes: List[BoundingBox],
+    scale_x: float,
+    scale_y: float,
+    target_width: int,
+    target_height: int,
+) -> List[BoundingBox]:
+    if scale_x <= 0 or scale_y <= 0:
+        raise ValueError("Box scale factors must be positive")
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError("Target image dimensions must be positive")
+
+    scaled_boxes: List[BoundingBox] = []
+    for box in boxes:
+        if not box.is_valid():
+            continue
+        scaled = box.scale(scale_x, scale_y).clip_to_image(
+            target_width, target_height
+        )
+        if scaled.is_valid(target_width, target_height):
+            scaled_boxes.append(scaled)
+    return scaled_boxes
+
+
 def resize_with_boxes(
     image: np.ndarray,
     boxes: List[BoundingBox],
@@ -34,14 +68,10 @@ def resize_with_boxes(
     scale_x = target_size / orig_w
     scale_y = target_size / orig_h
 
-    resized = cv2.resize(image, (target_size, target_size), interpolation=cv2.INTER_LINEAR)
-
-    scaled_boxes: List[BoundingBox] = []
-    for box in boxes:
-        new_box = box.scale(scale_x, scale_y).clip_to_image(target_size, target_size)
-        if new_box.is_valid(target_size, target_size) and new_box.area > 1.0:
-            scaled_boxes.append(new_box)
-
+    resized = resize_image(image, target_size)
+    scaled_boxes = scale_boxes(
+        boxes, scale_x, scale_y, target_size, target_size
+    )
     return resized, scaled_boxes
 
 

@@ -14,7 +14,12 @@ import tensorflow as tf
 
 import config
 from src.data.data_augmentation import apply_augmentation
-from src.preprocessing.image_preprocessor import load_image, resize_with_boxes, normalize_image
+from src.preprocessing.image_preprocessor import (
+    load_image,
+    normalize_image,
+    resize_image,
+    scale_boxes,
+)
 from src.preprocessing.annotation_parser import BoundingBox
 
 logger = logging.getLogger(__name__)
@@ -34,9 +39,18 @@ def _make_targets(boxes: List[List[float]], max_faces: int) -> np.ndarray:
     targets = np.zeros((max_faces, 5), dtype=np.float32)
     for i, box in enumerate(boxes):
         x, y, w, h = box
-        if w > 0 and h > 0:
-            targets[i, 0] = 1.0
-            targets[i, 1:5] = [x, y, w, h]
+        if (
+            not np.isfinite(box).all()
+            or w <= 0
+            or h <= 0
+            or x < 0
+            or y < 0
+            or x + w > config.INPUT_SIZE
+            or y + h > config.INPUT_SIZE
+        ):
+            raise ValueError(f"Invalid or out-of-bounds target box: {box}")
+        targets[i, 0] = 1.0
+        targets[i, 1:5] = [x, y, w, h]
     return targets
 
 
@@ -90,12 +104,40 @@ class FaceDetectionDataset:
 
         img = load_image(img_path)
         if img is None:
-            img = np.zeros((config.INPUT_SIZE, config.INPUT_SIZE, 3), dtype=np.float32)
-            targets = np.zeros((self.max_faces_per_image, 5), dtype=np.float32)
-            return img, targets
+            raise FileNotFoundError(f"Could not load dataset image: {img_path}")
 
+        original_height, original_width = img.shape[:2]
+        recorded_width = sample.get("original_width")
+        recorded_height = sample.get("original_height")
+        if (recorded_width is None) != (recorded_height is None):
+            raise ValueError(
+                f"Incomplete original image dimensions in annotations for {img_path}."
+            )
+        if (
+            recorded_width is not None
+            and recorded_height is not None
+            and (
+                recorded_width != original_width
+                or recorded_height != original_height
+            )
+        ):
+            raise ValueError(
+                f"Image dimensions for {img_path} are "
+                f"{original_width}x{original_height}, but the annotations record "
+                f"{recorded_width}x{recorded_height}."
+            )
+
+        annotation_size = int(sample.get("target_size", config.INPUT_SIZE))
+        if annotation_size <= 0:
+            raise ValueError(
+                f"Invalid annotation target_size for {img_path}: {annotation_size}"
+            )
         boxes = [BoundingBox(x=b[0], y=b[1], w=b[2], h=b[3]) for b in sample["boxes"]]
-        resized, scaled_boxes = resize_with_boxes(img, boxes, config.INPUT_SIZE)
+        scale = config.INPUT_SIZE / annotation_size
+        scaled_boxes = scale_boxes(
+            boxes, scale, scale, config.INPUT_SIZE, config.INPUT_SIZE
+        )
+        resized = resize_image(img, config.INPUT_SIZE)
         normalized = normalize_image(resized)
 
         box_lists = [b.to_list() for b in scaled_boxes]
