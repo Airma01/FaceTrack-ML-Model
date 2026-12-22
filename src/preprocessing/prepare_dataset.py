@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import random
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -153,6 +154,51 @@ def _summary(values: List[float]) -> Dict[str, float]:
     }
 
 
+def check_no_leakage(
+    train: List[Dict[str, Any]], *val_splits: List[Dict[str, Any]]
+) -> None:
+    """Reject duplicate samples and AFLW2000 images shared across splits."""
+    def key(sample: Dict[str, Any]) -> tuple[str, str]:
+        source = str(sample.get("source", "WIDER_FACE"))
+        image_path = os.path.normcase(os.path.normpath(sample["image_path"]))
+        return source, image_path
+
+    seen_train: set[tuple[str, str]] = set()
+    for sample in train:
+        sample_key = key(sample)
+        if sample_key in seen_train:
+            raise ValueError(
+                "Duplicate image path in training split "
+                f"for {sample_key[0]}: {sample['image_path']}"
+            )
+        seen_train.add(sample_key)
+
+    seen_aflw_train = {
+        sample_key for sample_key in seen_train if sample_key[0] == "AFLW2000"
+    }
+    aflw_val: set[tuple[str, str]] = set()
+    for split_index, split in enumerate(val_splits, start=1):
+        seen_val: set[tuple[str, str]] = set()
+        for sample in split:
+            sample_key = key(sample)
+            if sample_key in seen_val:
+                raise ValueError(
+                    f"Duplicate image path in validation split {split_index} "
+                    f"for {sample_key[0]}: {sample['image_path']}"
+                )
+            seen_val.add(sample_key)
+            if sample_key[0] == "AFLW2000":
+                aflw_val.add(sample_key)
+
+    shared_aflw = seen_aflw_train & aflw_val
+    if shared_aflw:
+        paths = sorted(path for _, path in shared_aflw)
+        raise ValueError(
+            "AFLW2000 validation images found in training: "
+            f"{paths[:5]}"
+        )
+
+
 def process_aflw(
     root: Path,
     target_size: int,
@@ -211,6 +257,7 @@ def process_aflw(
     n_val = max(1, int(round(len(samples) * val_fraction)))
     val = [samples[i] for i in sorted(order[:n_val])]
     train = [samples[i] for i in sorted(order[n_val:])]
+    check_no_leakage(train, val)
 
     for name, reason in invalid.items():
         logger.warning("Skipped %s: %s", name, reason)
@@ -305,6 +352,7 @@ def prepare_combined(
         config.SEED, config.AFLW_BOX_MARGINS, subset,
     )
     train = wider["train"] + aflw["train"]
+    check_no_leakage(train, wider["val"], aflw["val"])
     _write_json(config.COMBINED_TRAIN_JSON, train)
     _write_json(config.COMBINED_VAL_WIDER_JSON, wider["val"])
     _write_json(config.COMBINED_VAL_AFLW_JSON, aflw["val"])

@@ -2,15 +2,18 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 from scipy.io import savemat
 
+import config
 from src.data.dataset_loader import FaceDetectionDataset
 from src.evaluation.evaluate import check_evaluation_request
 from src.evaluation.metrics import evaluate_size_bucket
-from src.preprocessing.annotation_parser import parse_aflw_annotation
-from src.preprocessing.prepare_dataset import check_no_leakage
+from src.preprocessing.annotation_parser import box_from_landmarks, parse_aflw_annotation
+from src.preprocessing.prepare_dataset import check_no_leakage, prepare_combined
 
 
 class AFLWParserTests(unittest.TestCase):
@@ -46,6 +49,16 @@ class AFLWParserTests(unittest.TestCase):
             box, reason = self.parse(content)
             self.assertIsNone(box)
             self.assertTrue(reason)
+
+    def test_landmark_box_applies_top_margin_then_clips_to_image(self):
+        points = np.array([[5, 2], [50, 30]], dtype=np.float64)
+
+        box = box_from_landmarks(
+            points, 60, 40, margins=(0.0, 0.2, 0.0, 0.0)
+        )
+
+        assert box is not None
+        np.testing.assert_allclose(box.to_list(), [5, 0, 45, 30])
 
 
 class SizeBucketTests(unittest.TestCase):
@@ -83,6 +96,122 @@ class SamplingAndSplitTests(unittest.TestCase):
         row = {"image_path": "a.jpg", "source": "AFLW2000"}
         with self.assertRaisesRegex(ValueError, "found in training"):
             check_no_leakage([row], [row])
+
+    def test_duplicate_training_image_is_rejected(self):
+        row = {"image_path": "a.jpg", "source": "WIDER_FACE"}
+        with self.assertRaisesRegex(ValueError, "Duplicate image path in training"):
+            check_no_leakage([row, row])
+
+    def test_duplicate_validation_image_is_rejected(self):
+        row = {"image_path": "a.jpg", "source": "AFLW2000"}
+        with self.assertRaisesRegex(ValueError, "Duplicate image path in validation"):
+            check_no_leakage([], [row, row])
+
+    def test_same_relative_path_from_different_sources_is_not_a_duplicate(self):
+        train = [{"image_path": "face.jpg", "source": "WIDER_FACE"}]
+        val = [{"image_path": "face.jpg", "source": "AFLW2000"}]
+        check_no_leakage(train, val)
+
+
+class CombinedPreparationTests(unittest.TestCase):
+    def _write_image(self, path, color):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image = np.full((40, 80, 3), color, dtype=np.uint8)
+        self.assertTrue(cv2.imwrite(str(path), image))
+
+    def test_combined_preparation_labels_sources_scales_boxes_and_batches(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            wider_train = root / "wider_train"
+            wider_val = root / "wider_val"
+            aflw_root = root / "aflw"
+            train_annot = root / "wider_train.txt"
+            val_annot = root / "wider_val.txt"
+            combined_root = root / "processed" / "combined"
+
+            def create_wider_split(images_root, annotation_path, split):
+                lines = []
+                for index in range(2):
+                    relative = Path("person") / f"{split}_{index}.jpg"
+                    self._write_image(images_root / relative, 20 + index)
+                    lines.extend([relative.as_posix(), "1", "10 5 20 10 0 0 0 0 0 0"])
+                annotation_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            create_wider_split(wider_train, train_annot, "train")
+            create_wider_split(wider_val, val_annot, "val")
+
+            points = np.zeros((3, 68))
+            points[0] = np.linspace(10, 50, 68)
+            points[1] = np.linspace(10, 30, 68)
+            points[2] = 1000
+            for index in range(3):
+                image_path = aflw_root / f"face_{index}.jpg"
+                self._write_image(image_path, 40 + index)
+                savemat(str(aflw_root / f"face_{index}.mat"), {"pt3d_68": points})
+            self._write_image(aflw_root / "unmatched.jpg", 80)
+            self._write_image(aflw_root / "invalid.jpg", 90)
+            savemat(str(aflw_root / "invalid.mat"), {"other": np.zeros((1, 2))})
+
+            overrides = {
+                "WIDER_TRAIN_IMAGES": wider_train,
+                "WIDER_VAL_IMAGES": wider_val,
+                "WIDER_TRAIN_ANNOT": train_annot,
+                "WIDER_VAL_ANNOT": val_annot,
+                "AFLW_ROOT": aflw_root,
+                "COMBINED_DATASET_ROOT": combined_root,
+                "COMBINED_TRAIN_JSON": combined_root / "train_annotations.json",
+                "COMBINED_VAL_WIDER_JSON": combined_root / "val_wider_annotations.json",
+                "COMBINED_VAL_AFLW_JSON": combined_root / "val_aflw_annotations.json",
+                "COMBINED_STATS_JSON": combined_root / "preparation_stats.json",
+                "COMBINED_WIDER_TRAIN_SUBSET": None,
+                "COMBINED_WIDER_VAL_SUBSET": None,
+                "AFLW_VAL_FRACTION": 0.2,
+                "AFLW_BOX_MARGINS": (0.0, 0.2, 0.0, 0.0),
+            }
+            with patch.multiple(config, **overrides):
+                stats = prepare_combined()
+
+                with open(config.COMBINED_TRAIN_JSON, encoding="utf-8") as file:
+                    train = json.load(file)
+                with open(config.COMBINED_VAL_WIDER_JSON, encoding="utf-8") as file:
+                    val_wider = json.load(file)
+                with open(config.COMBINED_VAL_AFLW_JSON, encoding="utf-8") as file:
+                    val_aflw = json.load(file)
+
+                self.assertEqual(
+                    {sample["source"] for sample in train},
+                    {"WIDER_FACE", "AFLW2000"},
+                )
+                self.assertTrue(all(s["source"] == "WIDER_FACE" for s in val_wider))
+                self.assertTrue(all(s["source"] == "AFLW2000" for s in val_aflw))
+                self.assertEqual(stats["counts"]["combined_train"], len(train))
+                self.assertIn("invalid.mat", stats["aflw2000"]["invalid_annotations"])
+                self.assertIn(
+                    "unmatched.jpg",
+                    stats["aflw2000"]["missing_pairs"]["images_without_mat"],
+                )
+                self.assertIn("WIDER_FACE", stats["train"])
+                self.assertIn("AFLW2000", stats["train"])
+
+                wider_sample = next(s for s in train if s["source"] == "WIDER_FACE")
+                aflw_sample = next(s for s in train if s["source"] == "AFLW2000")
+                np.testing.assert_allclose(wider_sample["boxes"][0], [40, 40, 80, 80])
+                np.testing.assert_allclose(aflw_sample["boxes"][0], [40, 48, 160, 192])
+
+                dataset = FaceDetectionDataset(
+                    config.COMBINED_TRAIN_JSON,
+                    root,
+                    source_roots={
+                        "WIDER_FACE": wider_train,
+                        "AFLW2000": aflw_root,
+                    },
+                )
+                images, targets = next(iter(
+                    dataset.build(batch_size=2, shuffle=False, augment=False)
+                ))
+                self.assertEqual(tuple(images.shape), (2, config.INPUT_SIZE, config.INPUT_SIZE, 3))
+                self.assertEqual(tuple(targets.shape), (2, dataset.max_faces_per_image, 5))
+                self.assertTrue(np.all(targets.numpy()[:, 0, 0] == 1))
 
 
 class EvaluationRequestTests(unittest.TestCase):
