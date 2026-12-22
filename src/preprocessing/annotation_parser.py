@@ -202,6 +202,33 @@ def _landmarks_xy(array: np.ndarray, key: str) -> Optional[np.ndarray]:
     return xy if len(xy) >= _MIN_LANDMARKS[key] else None
 
 
+def raw_box_from_landmarks(
+    xy: np.ndarray, margins: Sequence[float]
+) -> Optional[BoundingBox]:
+    """Expanded landmark extent before clipping to the image."""
+    x1, y1 = xy.min(axis=0)
+    x2, y2 = xy.max(axis=0)
+    w, h = x2 - x1, y2 - y1
+    if w <= 0 or h <= 0:
+        return None
+    left, top, right, bottom = margins
+    return BoundingBox(
+        x=float(x1 - left * w),
+        y=float(y1 - top * h),
+        w=float(w * (1.0 + left + right)),
+        h=float(h * (1.0 + top + bottom)),
+    )
+
+
+def box_is_clipped(mat_path: Path, key: str, img_w: int, img_h: int,
+                   margins: Sequence[float]) -> bool:
+    """True if the expanded box for this file crossed an image edge."""
+    xy = _landmarks_xy(loadmat(str(mat_path))[key], key)
+    raw = raw_box_from_landmarks(xy, margins)
+    return bool(raw.x < 0 or raw.y < 0
+                or raw.x + raw.w > img_w or raw.y + raw.h > img_h)
+
+
 def box_from_landmarks(
     xy: np.ndarray,
     img_w: int,
@@ -209,18 +236,9 @@ def box_from_landmarks(
     margins: Sequence[float] = (0.0, 0.0, 0.0, 0.0),
 ) -> Optional[BoundingBox]:
     """Landmark extent, expanded by (left, top, right, bottom) and clipped."""
-    x1, y1 = xy.min(axis=0)
-    x2, y2 = xy.max(axis=0)
-    w, h = x2 - x1, y2 - y1
-    if w <= 0 or h <= 0:
+    raw = raw_box_from_landmarks(xy, margins)
+    if raw is None:
         return None
-    left, top, right, bottom = margins
-    raw = BoundingBox(
-        x=float(x1 - left * w),
-        y=float(y1 - top * h),
-        w=float(w * (1.0 + left + right)),
-        h=float(h * (1.0 + top + bottom)),
-    )
     clipped = raw.clip_to_image(img_w, img_h)
     if clipped.w < _MIN_FACE_PIXELS or clipped.h < _MIN_FACE_PIXELS:
         return None

@@ -29,6 +29,7 @@ from src.data.dataset_loader import (
 )
 from src.models.face_detector import build_face_detector, batch_encode_targets
 from src.losses.detection_loss import get_detection_loss
+from src.preprocessing.prepare_dataset import split_statistics
 from src.training.callbacks import plot_loss_curves
 
 logging.basicConfig(
@@ -143,6 +144,8 @@ def train(
     """
     if dataset not in ("wider", "combined", "aflw2000"):
         raise ValueError(f"Unknown dataset: {dataset}")
+    if not 0.0 <= wider_val_weight <= 1.0:
+        raise ValueError("wider_val_weight must be between 0 and 1")
     config.ensure_dirs()
     tf.keras.utils.set_random_seed(config.SEED)
 
@@ -309,6 +312,16 @@ def train(
     for epoch in range(start_epoch + 1, epochs + 1):
         if train_source is not None:
             train_source.epoch = epoch
+            # What this epoch draws from each source (before augmentation).
+            drawn = [train_source.samples[i] for i in train_source.epoch_indices(epoch)]
+            per_source = split_statistics(drawn)
+            for source, row in per_source.items():
+                logger.info(
+                    "  train %s: samples=%d (%.1f%%) faces=%d encoded=%d dropped=%d (%.1f%%)",
+                    source, row["images"], 100 * row["images"] / len(drawn),
+                    row["ground_truth_faces"], row["encoded_faces"],
+                    row["dropped_faces"], 100 * row["collision_rate"],
+                )
         t0 = time.time()
 
         train_losses = []
@@ -337,6 +350,7 @@ def train(
         split_counts: Dict[str, Dict[str, int]] = {}
         for split_name, val_ds in val_sets.items():
             val_losses = []
+            batch_sizes = []
             val_target_counts = {
                 "positive_grid_cells": 0,
                 "negative_grid_cells": 0,
@@ -355,9 +369,22 @@ def train(
                     loss_fn,
                 )
                 val_losses.append(loss)
+                batch_sizes.append(int(images.shape[0]))
             split_losses[split_name] = (
                 float(np.mean(val_losses)) if val_losses else float("nan")
             )
+            if dataset != "wider":
+                # Weight by batch size so a short last batch does not count extra.
+                split_losses[split_name] = float(np.average(
+                    [float(v) for v in val_losses], weights=batch_sizes))
+                kept = val_target_counts["positive_grid_cells"]
+                dropped = val_target_counts["face_annotations_dropped_due_to_grid_collisions"]
+                val_target_counts.update(
+                    ground_truth_faces=kept + dropped,
+                    encoded_faces=kept,
+                    dropped_faces=dropped,
+                    collision_rate=dropped / (kept + dropped) if kept + dropped else 0.0,
+                )
             split_counts[split_name] = val_target_counts
 
         # Checkpoint-selection score (also drives LR reduction / early stopping).
@@ -383,9 +410,14 @@ def train(
                 "  validation: %s",
                 "  ".join(f"{k}_loss={v:.4f}" for k, v in split_losses.items()),
             )
+            epoch_record["train_by_source"] = per_source
         target_diagnostics["epochs"].append(epoch_record)
 
         elapsed = time.time() - t0
+        if dataset != "wider":
+            column = history.setdefault("epoch_seconds", [])
+            column.extend([None] * (len(history["loss"]) - 1 - len(column)))
+            column.append(round(elapsed, 2))
         logger.info(
             "Epoch %d/%d  train_loss=%.4f  val_loss=%.4f  lr=%.4g  (%.1fs)",
             epoch, epochs, avg_train, avg_val, lr, elapsed,

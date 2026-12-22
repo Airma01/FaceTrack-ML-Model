@@ -41,6 +41,38 @@ logging.basicConfig(
 logger = logging.getLogger("evaluate")
 
 
+def named_checkpoints() -> Dict[str, Path]:
+    """Shortcuts for --model."""
+    combined = config.COMBINED_CHECKPOINT_DIR
+    return {
+        "wider-best": config.BEST_MODEL_DIR / "best.keras",
+        "wider-latest": config.LATEST_MODEL_DIR / "latest.keras",
+        "legacy-best": config.LEGACY_BEST_MODEL_DIR / "best.keras",
+        "legacy-latest": config.LEGACY_LATEST_MODEL_DIR / "latest.keras",
+        "combined-best": combined / "best_model" / "best.keras",
+        "combined-best-wider": combined / "best_model" / "best_wider.keras",
+        "combined-latest": combined / "latest_model" / "latest.keras",
+    }
+
+
+def check_evaluation_request(checkpoint: Optional[Path], dataset: str) -> None:
+    """Stop requests that would silently use, or overwrite, the WIDER baseline."""
+    if checkpoint is not None and not checkpoint.is_file():
+        raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint}")
+    if dataset != "wider":
+        if checkpoint is None:
+            raise ValueError(f"--dataset {dataset} needs --model or --checkpoint")
+        return
+    if checkpoint is not None:
+        parents = checkpoint.resolve().parents
+        for root in (config.COMBINED_CHECKPOINT_DIR, config.AFLW_CHECKPOINT_DIR):
+            if root.resolve() in parents:
+                raise ValueError(
+                    "--dataset wider writes the WIDER-only report. Use "
+                    "--dataset val_wider for this checkpoint."
+                )
+
+
 def resolve_checkpoint(checkpoint: Optional[Path] = None) -> Path:
     candidates = (
         [checkpoint]
@@ -339,6 +371,7 @@ def evaluate(
     dataset="wider" is the original behaviour. "val_wider" / "val_aflw" use the
     combined validation files and write to results/evaluation/combined/<tag>/.
     """
+    check_evaluation_request(checkpoint, dataset)
     config.ensure_dirs()
 
     logger.info("=" * 60)
@@ -449,7 +482,9 @@ def evaluate(
 
 def main():
     parser = argparse.ArgumentParser(description="FaceTrack Stage 5 – Evaluate")
-    parser.add_argument("--checkpoint", type=str, default=None)
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--checkpoint", type=str, default=None)
+    which.add_argument("--model", choices=sorted(named_checkpoints()), default=None)
     parser.add_argument("--subset", type=int, default=None)
     parser.add_argument("--conf", type=float, default=config.CONFIDENCE_THRESHOLD)
     parser.add_argument("--nms", type=float, default=config.NMS_IOU_THRESHOLD)
@@ -459,6 +494,8 @@ def main():
     args = parser.parse_args()
 
     ckpt = Path(args.checkpoint) if args.checkpoint else None
+    if args.model:
+        ckpt = named_checkpoints()[args.model]
     evaluate(
         checkpoint=ckpt,
         subset_size=args.subset or (
@@ -468,7 +505,7 @@ def main():
         nms_threshold=args.nms,
         batch_size=args.batch_size,
         dataset=args.dataset,
-        tag=args.tag,
+        tag=args.tag or args.model,
     )
 
 

@@ -119,6 +119,12 @@ def plot_loss_curves(history: Dict[str, List[float]], out_path: Path) -> None:
         plt.plot(epochs, history["loss"], "b-o", label="Train loss", markersize=4)
     if history.get("val_loss"):
         plt.plot(epochs, history["val_loss"], "r-o", label="Val loss", markersize=4)
+    for key, label, style in (
+        ("val_wider_loss", "WIDER val loss", "g--s"),
+        ("val_aflw_loss", "AFLW2000 val loss", "m--^"),
+    ):
+        if history.get(key):
+            plt.plot(epochs, history[key], style, label=label, markersize=4)
     plt.xlabel("Epoch")
     plt.ylabel("Loss")
     plt.title("Training & Validation Loss")
