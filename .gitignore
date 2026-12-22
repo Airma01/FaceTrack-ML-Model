@@ -1,12 +1,18 @@
-# Python virtual environment
+
+# Python virtual environments
 .venv/
+.venv*/
 venv/
 __pycache__/
 *.py[cod]
 
-# WIDER FACE original datasets
+# Original WIDER FACE datasets
 datasets/original/WIDER_FACE/WIDER_train/
 datasets/original/WIDER_FACE/WIDER_val/
+
+# Original AFLW2000 dataset
+datasets/original/AFLW2000/image*.jpg
+datasets/original/AFLW2000/image*.mat
 
 # Processed datasets
 datasets/processed/
@@ -17,5 +23,12 @@ checkpoints/
 # Training results
 results/
 
-# Jupyter
+# Jupyter notebooks
 .ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
