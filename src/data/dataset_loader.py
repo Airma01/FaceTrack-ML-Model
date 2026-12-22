@@ -8,6 +8,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Tuple, Optional, Dict, Any, List
+from collections import Counter
 
 import numpy as np
 import tensorflow as tf
@@ -61,10 +62,20 @@ class FaceDetectionDataset:
         images_root: Path,
         training: bool = False,
         subset_size: Optional[int] = None,
+        source_roots: Optional[Dict[str, Path]] = None,
+        subset_per_source: Optional[int] = None,
+        sampling: str = "natural",
+        aflw_weight: float = config.AFLW_SAMPLING_WEIGHT,
     ):
         self.json_path = json_path
         self.images_root = images_root
         self.training = training
+        self.source_roots = source_roots
+        if sampling not in ("natural", "balanced", "weighted"):
+            raise ValueError(f"Unknown sampling strategy: {sampling}")
+        self.sampling = sampling
+        self.aflw_weight = aflw_weight
+        self.epoch = 0  # set by the training loop for reproducible ordering
 
         if not json_path.is_file():
             raise FileNotFoundError(
@@ -75,6 +86,15 @@ class FaceDetectionDataset:
         self.samples = _load_json(json_path)
         if subset_size is not None and subset_size < len(self.samples):
             self.samples = self.samples[:subset_size]
+        if subset_per_source is not None:
+            seen: Counter = Counter()
+            kept = []
+            for sample in self.samples:
+                source = sample.get("source", "WIDER_FACE")
+                if seen[source] < subset_per_source:
+                    kept.append(sample)
+                    seen[source] += 1
+            self.samples = kept
         self.max_faces_per_image = max(
             config.MAX_FACES_PER_IMAGE,
             max((len(sample.get("boxes", [])) for sample in self.samples), default=0),
@@ -95,12 +115,54 @@ class FaceDetectionDataset:
             self.images_over_configured_face_capacity,
         )
 
+        if source_roots is not None:
+            logger.info("Samples per source: %s", self.source_counts())
+
     def __len__(self) -> int:
         return len(self.samples)
 
+    def source_counts(self) -> Dict[str, int]:
+        return dict(Counter(s.get("source", "WIDER_FACE") for s in self.samples))
+
+    def epoch_indices(self, epoch: int) -> np.ndarray:
+        """
+        Fully shuffled sample order for one epoch (same length as the dataset).
+
+        "balanced" gives each source an equal share and "weighted" gives AFLW2000
+        aflw_weight of the epoch. A source that needs more draws than it has is
+        cycled through whole permutations before any image repeats.
+        """
+        rng = np.random.default_rng([config.SEED, epoch])
+        total = len(self.samples)
+        groups: Dict[str, List[int]] = {}
+        for i, sample in enumerate(self.samples):
+            groups.setdefault(sample.get("source", "WIDER_FACE"), []).append(i)
+
+        if self.sampling == "natural" or len(groups) < 2:
+            return rng.permutation(total)
+        if set(groups) != {"WIDER_FACE", "AFLW2000"}:
+            raise ValueError(f"Resampling expects WIDER_FACE and AFLW2000, got {sorted(groups)}")
+
+        share = 0.5 if self.sampling == "balanced" else self.aflw_weight
+        if not 0.0 < share < 1.0:
+            raise ValueError("AFLW sampling weight must be between 0 and 1")
+        n_aflw = int(round(total * share))
+        parts = []
+        for source, count in (("AFLW2000", n_aflw), ("WIDER_FACE", total - n_aflw)):
+            members = np.array(groups[source])
+            repeats = -(-count // len(members))  # ceiling division
+            stream = np.concatenate([rng.permutation(members) for _ in range(max(repeats, 1))])
+            parts.append(stream[:count])
+        return rng.permutation(np.concatenate(parts))
+
+    def _image_path(self, sample: Dict[str, Any]) -> Path:
+        if self.source_roots is None:
+            return self.images_root / sample["image_path"]
+        return self.source_roots[sample["source"]] / sample["image_path"]
+
     def _load_and_preprocess(self, index: int) -> Tuple[np.ndarray, np.ndarray]:
         sample = self.samples[index]
-        img_path = self.images_root / sample["image_path"]
+        img_path = self._image_path(sample)
 
         img = load_image(img_path)
         if img is None:
@@ -157,7 +219,16 @@ class FaceDetectionDataset:
     def build(self, batch_size: int = config.BATCH_SIZE, shuffle: bool = True, augment: bool = True) -> tf.data.Dataset:
         indices = tf.data.Dataset.range(len(self.samples))
 
-        if self.training and shuffle:
+        if self.training and shuffle and self.source_roots is not None:
+            # Multi-source data: full shuffle / resampling in numpy. A small
+            # shuffle buffer would leave the sources poorly mixed.
+            def order():
+                yield from self.epoch_indices(self.epoch)
+
+            indices = tf.data.Dataset.from_generator(
+                order, output_signature=tf.TensorSpec(shape=(), dtype=tf.int64)
+            ).apply(tf.data.experimental.assert_cardinality(len(self.samples)))
+        elif self.training and shuffle:
             indices = indices.shuffle(buffer_size=min(1000, len(self.samples)), seed=config.SEED, reshuffle_each_iteration=True)
 
         ds = indices.map(self._py_load, num_parallel_calls=tf.data.AUTOTUNE)
@@ -195,3 +266,33 @@ def get_validation_dataset(batch_size: int = config.BATCH_SIZE, subset_size: Opt
         subset_size=subset_size or config.VAL_SUBSET_SIZE,
     )
     return ds.build(batch_size=batch_size, shuffle=False, augment=False)
+
+def get_source_dataset(
+    name: str,
+    split: str,
+    subset_size: Optional[int] = None,
+    sampling: str = "natural",
+    aflw_weight: float = config.AFLW_SAMPLING_WEIGHT,
+) -> FaceDetectionDataset:
+    """
+    name  : "combined" or "aflw2000"
+    split : "train", "val_wider" or "val_aflw"
+    subset_size limits each source separately (for quick tests).
+    """
+    combined = {
+        "train": config.COMBINED_TRAIN_JSON,
+        "val_wider": config.COMBINED_VAL_WIDER_JSON,
+        "val_aflw": config.COMBINED_VAL_AFLW_JSON,
+    }
+    aflw_only = {"train": config.AFLW_TRAIN_JSON, "val_aflw": config.AFLW_VAL_JSON}
+    paths = {"combined": combined, "aflw2000": aflw_only}[name]
+    training = split == "train"
+    return FaceDetectionDataset(
+        json_path=paths[split],
+        images_root=config.PROJECT_ROOT,  # unused: source_roots takes precedence
+        training=training,
+        source_roots=config.SOURCE_TRAIN_ROOTS if training else config.SOURCE_VAL_ROOTS,
+        subset_per_source=subset_size,
+        sampling=sampling,
+        aflw_weight=aflw_weight,
+    )

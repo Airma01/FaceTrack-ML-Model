@@ -5,6 +5,8 @@ Usage:
     python -m src.training.train
     python -m src.training.train --epochs 10 --batch-size 2 --subset 200
     python -m src.training.train --resume
+    python -m src.training.train --dataset combined --epochs 30 --batch-size 2
+    python -m src.training.train --dataset combined --resume
 """
 
 from __future__ import annotations
@@ -20,7 +22,11 @@ import numpy as np
 import tensorflow as tf
 
 import config
-from src.data.dataset_loader import get_training_dataset, get_validation_dataset
+from src.data.dataset_loader import (
+    get_source_dataset,
+    get_training_dataset,
+    get_validation_dataset,
+)
 from src.models.face_detector import build_face_detector, batch_encode_targets
 from src.losses.detection_loss import get_detection_loss
 from src.training.callbacks import plot_loss_curves
@@ -97,18 +103,24 @@ def save_training_records(
 
     import csv
     with open(history_csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["epoch", "loss", "val_loss", "lr"])
+        writer = csv.DictWriter(f, fieldnames=["epoch", *history.keys()])
         writer.writeheader()
         for i in range(len(history["loss"])):
-            writer.writerow({
-                "epoch": i + 1,
-                "loss": history["loss"][i],
-                "val_loss": history["val_loss"][i],
-                "lr": history["lr"][i],
-            })
+            writer.writerow(
+                {"epoch": i + 1, **{k: v[i] for k, v in history.items()}}
+            )
 
     with open(diagnostics_path, "w", encoding="utf-8") as f:
         json.dump(target_diagnostics, f, indent=2)
+
+
+def _history_keys(dataset: str) -> list:
+    keys = ["loss", "val_loss", "lr"]
+    if dataset == "combined":
+        keys += ["val_wider_loss", "val_aflw_loss"]
+    elif dataset == "aflw2000":
+        keys += ["val_aflw_loss"]
+    return keys
 
 
 def train(
@@ -118,7 +130,19 @@ def train(
     train_subset: Optional[int] = config.TRAIN_SUBSET_SIZE,
     val_subset: Optional[int] = config.VAL_SUBSET_SIZE,
     resume: bool = False,
+    dataset: str = "wider",
+    sampling: str = config.SAMPLING_STRATEGY,
+    aflw_weight: float = config.AFLW_SAMPLING_WEIGHT,
+    wider_val_weight: float = config.CHECKPOINT_WIDER_WEIGHT,
+    run_name: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """
+    dataset="wider" behaves exactly as before. "combined" and "aflw2000" write
+    to their own directories; run_name adds a subfolder (e.g. a smoke test).
+    For those two, train_subset/val_subset are per source (None = everything).
+    """
+    if dataset not in ("wider", "combined", "aflw2000"):
+        raise ValueError(f"Unknown dataset: {dataset}")
     config.ensure_dirs()
     tf.keras.utils.set_random_seed(config.SEED)
 
@@ -128,21 +152,58 @@ def train(
     logger.info("  train_subset=%s  val_subset=%s", train_subset, val_subset)
     logger.info("=" * 60)
 
-    train_ds = get_training_dataset(batch_size=batch_size, subset_size=train_subset)
-    val_ds = get_validation_dataset(batch_size=batch_size, subset_size=val_subset)
+    train_source = None
+    data_info: Dict[str, Any] = {}
+    if dataset == "wider":
+        train_ds = get_training_dataset(batch_size=batch_size, subset_size=train_subset)
+        val_sets = {"val": get_validation_dataset(batch_size=batch_size, subset_size=val_subset)}
+        latest_dir, best_dir = config.LATEST_MODEL_DIR, config.BEST_MODEL_DIR
+        history_dir, prefix = config.TRAINING_HISTORY_DIR, "corrected_"
+    else:
+        root = (config.COMBINED_CHECKPOINT_DIR if dataset == "combined"
+                else config.AFLW_CHECKPOINT_DIR)
+        if run_name:
+            root = root / run_name
+        latest_dir, best_dir = root / "latest_model", root / "best_model"
+        history_dir, prefix = root / "training_history", ""
 
-    latest_model_path = config.LATEST_MODEL_DIR / "latest.keras"
-    best_model_path = config.BEST_MODEL_DIR / "best.keras"
-    state_dir = config.LATEST_MODEL_DIR / "training_state"
-    history_json_path = (
-        config.TRAINING_HISTORY_DIR / "corrected_training_history.json"
-    )
-    history_csv_path = (
-        config.TRAINING_HISTORY_DIR / "corrected_training_history.csv"
-    )
-    diagnostics_path = (
-        config.TRAINING_HISTORY_DIR / "corrected_target_diagnostics.json"
-    )
+        train_source = get_source_dataset(
+            dataset, "train", train_subset, sampling, aflw_weight
+        )
+        train_ds = train_source.build(batch_size=batch_size, shuffle=True, augment=True)
+        splits = ["val_wider", "val_aflw"] if dataset == "combined" else ["val_aflw"]
+        val_data = {name: get_source_dataset(dataset, name, val_subset) for name in splits}
+        val_sets = {
+            name: d.build(batch_size=batch_size, shuffle=False, augment=False)
+            for name, d in val_data.items()
+        }
+        data_info = {
+            "train_samples": train_source.source_counts(),
+            "val_samples": {name: len(d) for name, d in val_data.items()},
+            "sampling": sampling,
+            "aflw_weight": aflw_weight if sampling == "weighted" else None,
+            "wider_val_weight": wider_val_weight if dataset == "combined" else None,
+        }
+        logger.info("Data: %s", data_info)
+
+    latest_model_path = latest_dir / "latest.keras"
+    best_model_path = best_dir / "best.keras"
+    best_wider_path = best_dir / "best_wider.keras"
+    state_dir = latest_dir / "training_state"
+    history_json_path = history_dir / f"{prefix}training_history.json"
+    history_csv_path = history_dir / f"{prefix}training_history.csv"
+    diagnostics_path = history_dir / f"{prefix}target_diagnostics.json"
+    run_config_path = history_dir / "run_config.json"
+
+    if resume and dataset != "wider" and run_config_path.is_file():
+        with open(run_config_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved != data_info:
+            raise ValueError(
+                "Resume settings differ from the saved run.\n"
+                f"  saved  : {saved}\n  current: {data_info}\n"
+                "Use the same --sampling/--subset options and prepared data."
+            )
 
     model = build_face_detector()
     optimizer = tf.keras.optimizers.Adam(learning_rate=learning_rate)
@@ -158,6 +219,12 @@ def train(
     lr_wait_state = tf.Variable(
         0, dtype=tf.int64, trainable=False, name="lr_wait"
     )
+    extra_state: Dict[str, tf.Variable] = {}
+    best_wider_state = tf.Variable(
+        float("inf"), dtype=tf.float32, trainable=False, name="best_wider_loss"
+    )
+    if dataset == "combined":
+        extra_state["best_wider_loss"] = best_wider_state
     checkpoint = tf.train.Checkpoint(
         model=model,
         optimizer=optimizer,
@@ -165,6 +232,7 @@ def train(
         best_val_loss=best_val_state,
         early_stop_wait=early_stop_state,
         lr_wait=lr_wait_state,
+        **extra_state,
     )
     checkpoint_manager = tf.train.CheckpointManager(
         checkpoint, str(state_dir), max_to_keep=3
@@ -188,7 +256,7 @@ def train(
             with open(history_json_path, "r", encoding="utf-8") as f:
                 history = json.load(f)
         else:
-            history = {"loss": [], "val_loss": [], "lr": []}
+            history = {key: [] for key in _history_keys(dataset)}
         history = {
             key: values[:start_epoch]
             for key, values in history.items()
@@ -222,7 +290,11 @@ def train(
         early_stop_wait = 0
         lr_wait = 0
         lr = learning_rate
-        history: Dict[str, list] = {"loss": [], "val_loss": [], "lr": []}
+        history: Dict[str, list] = {key: [] for key in _history_keys(dataset)}
+        if dataset != "wider":
+            history_dir.mkdir(parents=True, exist_ok=True)
+            with open(run_config_path, "w", encoding="utf-8") as f:
+                json.dump(data_info, f, indent=2)
         target_diagnostics = {"epochs": []}
         logger.info("Built new model (%s parameters)", f"{model.count_params():,}")
 
@@ -232,7 +304,11 @@ def train(
         "grid cell are reduced to one deterministic largest-face target."
     )
 
+    history_dir.mkdir(parents=True, exist_ok=True)
+
     for epoch in range(start_epoch + 1, epochs + 1):
+        if train_source is not None:
+            train_source.epoch = epoch
         t0 = time.time()
 
         train_losses = []
@@ -257,35 +333,57 @@ def train(
             train_losses.append(loss)
         avg_train = float(np.mean(train_losses)) if train_losses else float("nan")
 
-        val_losses = []
-        val_target_counts = {
-            "positive_grid_cells": 0,
-            "negative_grid_cells": 0,
-            "face_annotations_dropped_due_to_grid_collisions": 0,
-        }
-        for images, targets in val_ds:
-            grid_targets, batch_stats = absolute_to_grid_targets(
-                targets, return_stats=True
+        split_losses: Dict[str, float] = {}
+        split_counts: Dict[str, Dict[str, int]] = {}
+        for split_name, val_ds in val_sets.items():
+            val_losses = []
+            val_target_counts = {
+                "positive_grid_cells": 0,
+                "negative_grid_cells": 0,
+                "face_annotations_dropped_due_to_grid_collisions": 0,
+            }
+            for images, targets in val_ds:
+                grid_targets, batch_stats = absolute_to_grid_targets(
+                    targets, return_stats=True
+                )
+                for key in val_target_counts:
+                    val_target_counts[key] += batch_stats[key]
+                loss = _val_step_graph(
+                    model,
+                    images,
+                    tf.constant(grid_targets, dtype=tf.float32),
+                    loss_fn,
+                )
+                val_losses.append(loss)
+            split_losses[split_name] = (
+                float(np.mean(val_losses)) if val_losses else float("nan")
             )
-            for key in val_target_counts:
-                val_target_counts[key] += batch_stats[key]
-            loss = _val_step_graph(
-                model,
-                images,
-                tf.constant(grid_targets, dtype=tf.float32),
-                loss_fn,
+            split_counts[split_name] = val_target_counts
+
+        # Checkpoint-selection score (also drives LR reduction / early stopping).
+        if dataset == "combined":
+            avg_val = (
+                wider_val_weight * split_losses["val_wider"]
+                + (1.0 - wider_val_weight) * split_losses["val_aflw"]
             )
-            val_losses.append(loss)
-        avg_val = float(np.mean(val_losses)) if val_losses else float("nan")
+        else:
+            avg_val = next(iter(split_losses.values()))
 
         history["loss"].append(avg_train)
         history["val_loss"].append(avg_val)
         history["lr"].append(lr)
-        target_diagnostics["epochs"].append({
-            "epoch": epoch,
-            "train": train_target_counts,
-            "validation": val_target_counts,
-        })
+        epoch_record = {"epoch": epoch, "train": train_target_counts}
+        if dataset == "wider":
+            epoch_record["validation"] = split_counts["val"]
+        else:
+            for split_name, value in split_losses.items():
+                history[f"{split_name}_loss"].append(value)
+                epoch_record[split_name] = split_counts[split_name]
+            logger.info(
+                "  validation: %s",
+                "  ".join(f"{k}_loss={v:.4f}" for k, v in split_losses.items()),
+            )
+        target_diagnostics["epochs"].append(epoch_record)
 
         elapsed = time.time() - t0
         logger.info(
@@ -304,6 +402,12 @@ def train(
         else:
             early_stop_wait += 1
             lr_wait += 1
+
+        if dataset == "combined":
+            wider_loss = split_losses["val_wider"]
+            if np.isfinite(wider_loss) and wider_loss < float(best_wider_state.numpy()):
+                best_wider_state.assign(wider_loss)
+                save_model(model, best_wider_path)
 
         if lr_wait >= config.REDUCE_LR_PATIENCE and lr > config.MIN_LEARNING_RATE:
             lr = max(lr * config.REDUCE_LR_FACTOR, config.MIN_LEARNING_RATE)
@@ -335,9 +439,7 @@ def train(
         history_csv_path,
         diagnostics_path,
     )
-    plot_loss_curves(
-        history, config.TRAINING_HISTORY_DIR / "corrected_loss_curve.png"
-    )
+    plot_loss_curves(history, history_dir / f"{prefix}loss_curve.png")
     logger.info("Training finished. Best val_loss=%.4f", best_val_loss)
     return history
 
@@ -351,10 +453,21 @@ def main():
     parser.add_argument("--train-subset", type=int, default=None)
     parser.add_argument("--val-subset", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--dataset", choices=["wider", "combined", "aflw2000"], default="wider")
+    parser.add_argument("--sampling", choices=["natural", "balanced", "weighted"],
+                        default=config.SAMPLING_STRATEGY)
+    parser.add_argument("--aflw-weight", type=float, default=config.AFLW_SAMPLING_WEIGHT)
+    parser.add_argument("--wider-val-weight", type=float,
+                        default=config.CHECKPOINT_WIDER_WEIGHT)
+    parser.add_argument("--run-name", type=str, default=None,
+                        help="combined/aflw2000: separate output subfolder")
     args = parser.parse_args()
 
-    train_subset = args.subset or args.train_subset or config.TRAIN_SUBSET_SIZE
-    val_subset = args.subset or args.val_subset or config.VAL_SUBSET_SIZE
+    train_subset = args.subset or args.train_subset
+    val_subset = args.subset or args.val_subset
+    if args.dataset == "wider":
+        train_subset = train_subset or config.TRAIN_SUBSET_SIZE
+        val_subset = val_subset or config.VAL_SUBSET_SIZE
 
     train(
         epochs=args.epochs,
@@ -363,6 +476,11 @@ def main():
         train_subset=train_subset,
         val_subset=val_subset,
         resume=args.resume,
+        dataset=args.dataset,
+        sampling=args.sampling,
+        aflw_weight=args.aflw_weight,
+        wider_val_weight=args.wider_val_weight,
+        run_name=args.run_name,
     )
 
 

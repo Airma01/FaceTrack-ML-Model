@@ -4,7 +4,7 @@ FaceTrack-ML-Model Configuration
 """
 
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -84,3 +84,51 @@ def ensure_dirs() -> None:
         PROCESSED_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# AFLW2000-3D and combined WIDER FACE + AFLW2000 training.
+# Nothing above this line changed; WIDER-only runs use the same paths as before.
+# ---------------------------------------------------------------------------
+DATASET_ROOT = PROJECT_ROOT / "datasets"
+AFLW_ROOT = DATASET_ROOT / "original" / "AFLW2000"
+
+COMBINED_DATASET_ROOT = PROCESSED_DIR / "combined"
+COMBINED_TRAIN_JSON = COMBINED_DATASET_ROOT / "train_annotations.json"
+COMBINED_VAL_WIDER_JSON = COMBINED_DATASET_ROOT / "val_wider_annotations.json"
+COMBINED_VAL_AFLW_JSON = COMBINED_DATASET_ROOT / "val_aflw_annotations.json"
+COMBINED_STATS_JSON = COMBINED_DATASET_ROOT / "preparation_stats.json"
+
+# AFLW2000-only experiment (kept apart from the combined files).
+AFLW_DATASET_ROOT = PROCESSED_DIR / "aflw2000"
+AFLW_TRAIN_JSON = AFLW_DATASET_ROOT / "train_annotations.json"
+AFLW_VAL_JSON = AFLW_DATASET_ROOT / "val_annotations.json"
+AFLW_STATS_JSON = AFLW_DATASET_ROOT / "preparation_stats.json"
+
+# Image paths stored in JSON are relative to the root of their "source".
+SOURCE_TRAIN_ROOTS: Dict[str, Path] = {"WIDER_FACE": WIDER_TRAIN_IMAGES, "AFLW2000": AFLW_ROOT}
+SOURCE_VAL_ROOTS: Dict[str, Path] = {"WIDER_FACE": WIDER_VAL_IMAGES, "AFLW2000": AFLW_ROOT}
+
+COMBINED_CHECKPOINT_DIR = CHECKPOINT_DIR / "wider_aflw_combined"
+AFLW_CHECKPOINT_DIR = CHECKPOINT_DIR / "aflw2000_only"
+COMBINED_EVALUATION_DIR = EVALUATION_DIR / "combined"
+
+AFLW_VAL_FRACTION: float = 0.2  # 2000 files -> 1600 train / 400 val
+
+# WIDER subset sizes for combined preparation. Train follows the WIDER-only
+# baseline (2000) so that adding AFLW2000 is the only change in the experiment.
+# None = every WIDER image.
+COMBINED_WIDER_TRAIN_SUBSET: Optional[int] = TRAIN_SUBSET_SIZE
+COMBINED_WIDER_VAL_SUBSET: Optional[int] = None
+
+# Fractions of the landmark box added on each side (left, top, right, bottom).
+# 68-point landmarks stop at the eyebrows; WIDER boxes include the forehead.
+# The top margin is a heuristic, not ground truth. Verify it visually.
+AFLW_BOX_MARGINS: Tuple[float, float, float, float] = (0.0, 0.2, 0.0, 0.0)
+
+# "natural" | "balanced" | "weighted"
+SAMPLING_STRATEGY: str = "natural"
+AFLW_SAMPLING_WEIGHT: float = 0.3  # AFLW share of each epoch for "weighted"
+
+# Best combined model: lowest w * val_wider_loss + (1 - w) * val_aflw_loss
+CHECKPOINT_WIDER_WEIGHT: float = 0.5

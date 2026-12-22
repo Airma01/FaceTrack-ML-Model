@@ -1,5 +1,8 @@
 """
-WIDER FACE Annotation Parser
+WIDER FACE and AFLW2000-3D Annotation Parsers
+
+Both produce ImageAnnotation objects holding [x, y, w, h] boxes in original
+image pixels.
 """
 
 from __future__ import annotations
@@ -8,7 +11,10 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy.io import loadmat
 
 logger = logging.getLogger(__name__)
 
@@ -159,3 +165,114 @@ def parse_wider_annotation_file(
         sum(a.num_faces for a in annotations),
     )
     return annotations
+
+# ---------------------------------------------------------------------------
+# AFLW2000-3D
+#
+# Box derivation: min/max of the x and y coordinates of the landmarks.
+#   pt3d_68 : (3, 68) or (2, 68). Rows 0 and 1 are image pixel x and y (the
+#             dataset's Code/main_show_without_BFM.m plots them directly on the
+#             image). Row 2 is depth and is ignored.
+#   pt2d    : (2, N), fallback only. Invisible points are stored as -1.
+#
+# Limitations: the landmarks stop at the eyebrows and exclude ears and hair;
+# pt3d_68 includes self-occluded points; pt2d covers visible points only; other
+# people in an AFLW photo are not annotated.
+# ---------------------------------------------------------------------------
+AFLW_LANDMARK_KEYS: Tuple[str, ...] = ("pt3d_68", "pt2d")
+_MIN_LANDMARKS = {"pt3d_68": 68, "pt2d": 5}
+_MIN_FACE_PIXELS = 10.0
+
+
+def _landmarks_xy(array: np.ndarray, key: str) -> Optional[np.ndarray]:
+    """Return usable (N, 2) image points, or None if the array is unusable."""
+    points = np.asarray(array)
+    if points.ndim != 2 or not np.issubdtype(points.dtype, np.number):
+        return None
+    points = points.astype(np.float64)
+    if points.shape[0] not in (2, 3):  # stored as (N, 2) or (N, 3)
+        points = points.T
+    if points.shape[0] not in (2, 3):
+        return None
+    xy = points[:2].T
+    keep = np.isfinite(xy).all(axis=1)
+    if key == "pt2d":
+        keep &= ~np.isclose(xy, -1.0).any(axis=1)
+    xy = xy[keep]
+    return xy if len(xy) >= _MIN_LANDMARKS[key] else None
+
+
+def box_from_landmarks(
+    xy: np.ndarray,
+    img_w: int,
+    img_h: int,
+    margins: Sequence[float] = (0.0, 0.0, 0.0, 0.0),
+) -> Optional[BoundingBox]:
+    """Landmark extent, expanded by (left, top, right, bottom) and clipped."""
+    x1, y1 = xy.min(axis=0)
+    x2, y2 = xy.max(axis=0)
+    w, h = x2 - x1, y2 - y1
+    if w <= 0 or h <= 0:
+        return None
+    left, top, right, bottom = margins
+    raw = BoundingBox(
+        x=float(x1 - left * w),
+        y=float(y1 - top * h),
+        w=float(w * (1.0 + left + right)),
+        h=float(h * (1.0 + top + bottom)),
+    )
+    clipped = raw.clip_to_image(img_w, img_h)
+    if clipped.w < _MIN_FACE_PIXELS or clipped.h < _MIN_FACE_PIXELS:
+        return None
+    # Landmarks mostly outside the picture indicate a mismatched annotation.
+    if clipped.area < 0.5 * raw.area:
+        return None
+    return clipped
+
+
+def parse_aflw_annotation(
+    mat_path: Path,
+    img_w: int,
+    img_h: int,
+    margins: Sequence[float],
+) -> Tuple[Optional[BoundingBox], str]:
+    """
+    Read one .mat file. Returns (box, landmark_key_used) on success or
+    (None, reason) on failure. Never invents a box.
+    """
+    try:
+        data = loadmat(str(mat_path))
+    except Exception as exc:  # scipy raises several unrelated types here
+        return None, f"unreadable MAT file ({type(exc).__name__}: {exc})"
+
+    problems = []
+    for key in AFLW_LANDMARK_KEYS:
+        if key not in data:
+            continue
+        xy = _landmarks_xy(data[key], key)
+        if xy is None:
+            problems.append(f"{key} has unusable shape/values {np.shape(data[key])}")
+            continue
+        box = box_from_landmarks(xy, img_w, img_h, margins)
+        if box is None:
+            problems.append(f"{key} gives a degenerate or out-of-image box")
+            continue
+        return box, key
+    if not problems:
+        keys = sorted(k for k in data if not k.startswith("__"))
+        problems.append(f"no landmark key; found {keys}")
+    return None, "; ".join(problems)
+
+
+def find_aflw_pairs(root: Path) -> Tuple[List[Tuple[Path, Path]], Dict[str, List[str]]]:
+    """Pair .jpg and .mat files by filename stem (top level of root only)."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"AFLW2000 directory not found: {root}")
+    images = {p.stem: p for p in root.iterdir() if p.suffix.lower() in (".jpg", ".jpeg")}
+    mats = {p.stem: p for p in root.iterdir() if p.suffix.lower() == ".mat"}
+    pairs = [(images[s], mats[s]) for s in sorted(images.keys() & mats.keys())]
+    missing = {
+        "images_without_mat": sorted(images[s].name for s in images.keys() - mats.keys()),
+        "mats_without_image": sorted(mats[s].name for s in mats.keys() - images.keys()),
+    }
+    return pairs, missing

@@ -12,7 +12,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 def cmd_prepare(args):
     from src.preprocessing.prepare_dataset import main as prepare_main
-    prepare_main(subset=args.subset)
+    prepare_main(subset=args.subset, dataset=args.dataset,
+                 wider_train_subset=args.wider_train_subset,
+                 full_wider=args.full_wider)
 
 
 def cmd_test(args):
@@ -54,6 +56,9 @@ def main():
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("prepare")
     p.add_argument("--subset", type=int, default=None)
+    p.add_argument("--dataset", choices=["wider", "aflw2000", "combined"], default="wider")
+    p.add_argument("--wider-train-subset", type=int, default=None)
+    p.add_argument("--full-wider", action="store_true")
     p.set_defaults(func=cmd_prepare)
     t = sub.add_parser("test")
     t.set_defaults(func=cmd_test)

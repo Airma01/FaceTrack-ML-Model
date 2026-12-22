@@ -5,6 +5,7 @@ Usage:
     python -m src.evaluation.evaluate
     python -m src.evaluation.evaluate --checkpoint checkpoints/best_model/best.keras
     python -m src.evaluation.evaluate --subset 50 --conf 0.5
+    python -m src.evaluation.evaluate --dataset val_aflw --checkpoint PATH --tag combined
 """
 
 from __future__ import annotations
@@ -21,13 +22,15 @@ import tensorflow as tf
 import cv2
 
 import config
-from src.data.dataset_loader import FaceDetectionDataset
+from src.data.dataset_loader import FaceDetectionDataset, get_source_dataset
 from src.models.face_detector import batch_encode_targets, decode_predictions, nms
 from src.evaluation.metrics import (
     match_predictions,
     compute_precision_recall_f1,
     compute_average_precision,
     compute_ap_range,
+    evaluate_size_bucket,
+    SIZE_BUCKETS,
 )
 from src.losses.detection_loss import DetectionLoss
 
@@ -72,6 +75,7 @@ def run_inference(
     conf_threshold: float = config.CONFIDENCE_THRESHOLD,
     nms_threshold: float = config.NMS_IOU_THRESHOLD,
     batch_size: int = config.BATCH_SIZE,
+    max_images_kept: Optional[int] = None,
 ) -> Tuple[List[np.ndarray], List[np.ndarray], List[np.ndarray], Dict[str, Any]]:
     ds = dataset.build(batch_size=batch_size, shuffle=False, augment=False)
 
@@ -162,8 +166,9 @@ def run_inference(
                 ground_truth_widths.append(gt_boxes[:, 2])
                 ground_truth_heights.append(gt_boxes[:, 3])
 
-            img_u8 = (np.clip(imgs_np[b], 0, 1) * 255).astype(np.uint8)
-            all_images.append(img_u8)
+            if max_images_kept is None or len(all_images) < max_images_kept:
+                img_u8 = (np.clip(imgs_np[b], 0, 1) * 255).astype(np.uint8)
+                all_images.append(img_u8)
 
     def distribution(parts: List[np.ndarray]) -> Dict[str, Any]:
         values = np.concatenate(parts) if parts else np.zeros((0,), dtype=np.float32)
@@ -327,7 +332,13 @@ def evaluate(
     conf_threshold: float = config.CONFIDENCE_THRESHOLD,
     nms_threshold: float = config.NMS_IOU_THRESHOLD,
     batch_size: int = config.BATCH_SIZE,
+    dataset: str = "wider",
+    tag: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """
+    dataset="wider" is the original behaviour. "val_wider" / "val_aflw" use the
+    combined validation files and write to results/evaluation/combined/<tag>/.
+    """
     config.ensure_dirs()
 
     logger.info("=" * 60)
@@ -337,12 +348,23 @@ def evaluate(
     checkpoint_used = resolve_checkpoint(checkpoint)
     model = load_best_model(checkpoint_used)
 
-    val_data = FaceDetectionDataset(
-        json_path=config.PROCESSED_VAL_JSON,
-        images_root=config.WIDER_VAL_IMAGES,
-        training=False,
-        subset_size=subset_size,
-    )
+    if dataset == "wider":
+        out_dir = config.CORRECTED_EVALUATION_DIR
+        samples_dir = config.CORRECTED_SAMPLE_PREDICTIONS_DIR
+        max_images_kept = None
+        val_data = FaceDetectionDataset(
+            json_path=config.PROCESSED_VAL_JSON,
+            images_root=config.WIDER_VAL_IMAGES,
+            training=False,
+            subset_size=subset_size,
+        )
+    else:
+        name = tag or f"{checkpoint_used.parent.parent.name}_{checkpoint_used.stem}"
+        out_dir = config.COMBINED_EVALUATION_DIR / name / dataset
+        samples_dir = out_dir / "sample_predictions"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        max_images_kept = 100  # limits RAM use; sample pictures come from these
+        val_data = get_source_dataset("combined", dataset, subset_size)
 
     logger.info("Running inference on %d validation images ...", len(val_data))
     all_preds, all_gts, all_images, diagnostics = run_inference(
@@ -350,6 +372,7 @@ def evaluate(
         conf_threshold=conf_threshold,
         nms_threshold=nms_threshold,
         batch_size=batch_size,
+        max_images_kept=max_images_kept,
     )
 
     report, prec_curve, rec_curve = compute_metrics(
@@ -359,17 +382,28 @@ def evaluate(
         confidence_threshold=conf_threshold,
     )
     report["diagnostics"] = diagnostics
+    matched_conf = []
+    for preds, gts in zip(all_preds, all_gts):
+        shown = preds[preds[:, 4] >= conf_threshold]
+        matched_conf.extend(shown[:, 4].tolist())
+    report["mean_detection_confidence"] = (
+        float(np.mean(matched_conf)) if matched_conf else 0.0
+    )
+    report["by_face_size"] = {
+        name: evaluate_size_bucket(all_preds, all_gts, low, high, conf_threshold)
+        for name, (low, high) in SIZE_BUCKETS.items()
+    }
     report["checkpoint"] = str(checkpoint_used)
     report["confidence_threshold"] = conf_threshold
     report["nms_iou_threshold"] = nms_threshold
 
-    report_path = config.CORRECTED_EVALUATION_DIR / "evaluation_report.json"
+    report_path = out_dir / "evaluation_report.json"
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     logger.info("Saved evaluation report → %s", report_path)
 
     import csv
-    csv_path = config.CORRECTED_EVALUATION_DIR / "metrics.csv"
+    csv_path = out_dir / "metrics.csv"
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["metric", "value"])
@@ -379,16 +413,17 @@ def evaluate(
 
     plot_pr_curve(
         prec_curve, rec_curve,
-        config.CORRECTED_EVALUATION_DIR / "precision_recall_curve.png",
+        out_dir / "precision_recall_curve.png",
         report["AP50"],
     )
 
     display_preds = [
         preds[preds[:, 4] >= conf_threshold] for preds in all_preds
     ]
+    kept = len(all_images)
     save_sample_predictions(
-        all_images, display_preds, all_gts,
-        config.CORRECTED_SAMPLE_PREDICTIONS_DIR,
+        all_images, display_preds[:kept], all_gts[:kept],
+        samples_dir,
         max_samples=12,
     )
 
@@ -403,6 +438,10 @@ def evaluate(
     print(f"  AP50             : {report['AP50']:.4f}")
     print(f"  AP50:95          : {report['AP50:95']:.4f}")
     print(f"  Mean IoU (matched): {report['mean_iou_matched']:.4f}")
+    print("  By face size (longest side at input resolution):")
+    for name, row in report["by_face_size"].items():
+        if row["faces"]:
+            print(f"    {name:<17} faces={row['faces']:<6} recall={row['recall']:.4f} AP50={row['AP50']:.4f}")
     print("========================================\n")
 
     return report
@@ -415,15 +454,21 @@ def main():
     parser.add_argument("--conf", type=float, default=config.CONFIDENCE_THRESHOLD)
     parser.add_argument("--nms", type=float, default=config.NMS_IOU_THRESHOLD)
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE)
+    parser.add_argument("--dataset", choices=["wider", "val_wider", "val_aflw"], default="wider")
+    parser.add_argument("--tag", type=str, default=None, help="name of the model being evaluated")
     args = parser.parse_args()
 
     ckpt = Path(args.checkpoint) if args.checkpoint else None
     evaluate(
         checkpoint=ckpt,
-        subset_size=args.subset or config.VAL_SUBSET_SIZE,
+        subset_size=args.subset or (
+            config.VAL_SUBSET_SIZE if args.dataset == "wider" else None
+        ),
         conf_threshold=args.conf,
         nms_threshold=args.nms,
         batch_size=args.batch_size,
+        dataset=args.dataset,
+        tag=args.tag,
     )
 
 

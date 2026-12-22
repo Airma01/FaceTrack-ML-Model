@@ -80,3 +80,8 @@ def build_detection_head(
         name=f"{name}_pred",
     )(x)
     return predictions
+
+
+# Saved .keras files refer to the initializer by class name. Registering it here
+# lets load_model() reload them; the architecture and file format are unchanged.
+tf.keras.utils.get_custom_objects()["ObjectnessBiasInitializer"] = ObjectnessBiasInitializer

@@ -172,3 +172,72 @@ def compute_ap_range(
     results["AP50:95"] = float(np.mean(aps)) if aps else 0.0
     results["AP50"] = results.get("AP50", 0.0)
     return results
+
+SIZE_BUCKETS = {
+    # longest box side in pixels at network input size: [low, high)
+    "under_16px": (0.0, 16.0),
+    "16_to_32px": (16.0, 32.0),
+    "small_under_32px": (0.0, 32.0),
+    "32_to_96px": (32.0, 96.0),
+    "96px_and_up": (96.0, float("inf")),
+}
+
+
+def evaluate_size_bucket(
+    all_pred_boxes: List[np.ndarray],
+    all_gt_boxes: List[np.ndarray],
+    low: float,
+    high: float,
+    confidence_threshold: float,
+    iou_threshold: float = 0.5,
+) -> Dict[str, float]:
+    """
+    Recall and AP for faces in one size range.
+
+    COCO-style: faces outside the range are ignored (a detection matching one is
+    neither TP nor FP), and unmatched detections outside the range are ignored.
+    """
+    records = []  # (confidence, is_tp)
+    n_gt = 0
+    for preds, gts in zip(all_pred_boxes, all_gt_boxes):
+        side = np.maximum(gts[:, 2], gts[:, 3]) if len(gts) else np.zeros(0)
+        inside = (side >= low) & (side < high)
+        n_gt += int(inside.sum())
+        matched = np.zeros(len(gts), dtype=bool)
+        for i in np.argsort(-preds[:, 4], kind="stable"):
+            pred = preds[i]
+            best = {True: (0.0, -1), False: (0.0, -1)}
+            for j in range(len(gts)):
+                if matched[j]:
+                    continue
+                iou = box_iou(pred, gts[j])
+                key = bool(inside[j])
+                if iou > best[key][0]:
+                    best[key] = (iou, j)
+            if best[True][0] >= iou_threshold:
+                matched[best[True][1]] = True
+                records.append((float(pred[4]), 1))
+            elif best[False][0] >= iou_threshold:
+                matched[best[False][1]] = True
+            elif low <= max(pred[2], pred[3]) < high:
+                records.append((float(pred[4]), 0))
+
+    if n_gt == 0:
+        return {"faces": 0}
+    records.sort(key=lambda r: -r[0])
+    hits = np.array([r[1] for r in records], dtype=np.float64)
+    confs = np.array([r[0] for r in records], dtype=np.float64)
+    tp = np.cumsum(hits)
+    recall = tp / n_gt
+    precision = tp / np.arange(1, len(hits) + 1)
+    envelope = np.maximum.accumulate(precision[::-1])[::-1]
+    ap = float(np.sum(np.diff(np.concatenate(([0.0], recall))) * envelope))
+    at_conf = hits[confs >= confidence_threshold]
+    true_conf = confs[(confs >= confidence_threshold) & (hits == 1)]
+    return {
+        "faces": n_gt,
+        "AP50": ap,
+        "recall": float(at_conf.sum() / n_gt),
+        "precision": float(at_conf.mean()) if at_conf.size else 0.0,
+        "mean_confidence_of_true_positives": float(true_conf.mean()) if true_conf.size else 0.0,
+    }
