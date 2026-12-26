@@ -1,46 +1,44 @@
-# WebFace dataset reader
+# CASIA-WebFace RecordIO validation
 
-`src/recognition/dataset.py` reads InsightFace's `faces_webface_112x112`
-package directly. It loads the small text index and label list, then seeks to
-one RecordIO byte offset per requested image. Images stay in `train.rec`; the
-reader does not extract the archive or cache the full dataset in RAM.
+Use `python -m src.recognition.dataset --validate-all` from the repository root
+to inspect every indexed record, verify its RecordIO header and metadata
+identity ranges, and decode every image. Add `--report PATH` to save the JSON
+report. This command never starts training and does not extract the archive.
 
-## Record and identity mapping
+## Record layout and label source
 
-For this supplied package, the first `train.lst` column is a RecordIO header
-label (zero for the listed images), not an index. The second list column is
-the original image path, the third is the integer identity class, and later
-columns contain the face box and five landmarks. List rows map by order to
-sequential one-based RecordIO keys, which are checked against the embedded
-record key. The reader reports indexed keys with no list row as unlabeled;
-the supplied index has more entries than the list. Never use a list row
-number as a byte offset.
+Each record is stored as a four-byte MXNet RecordIO magic value, a little
+endian uint32 payload length, a 24-byte `IRHeader` (`flag`, float label, id,
+id2), then payload and up to three alignment bytes. The `train.idx` row maps a
+RecordIO key directly to a byte offset. The `id` field is checked against that
+key. MXNet's `pack`/`unpack` source documents that `flag > 0` means the label is
+a float array stored at the beginning of payload; the supplied archive uses
+flag 2 for identity range metadata. [MXNet RecordIO source](https://github.com/apache/mxnet/blob/master/python/mxnet/recordio.py)
 
-## Preprocessing and batching
+In the supplied archive, key 0 contains the range of identity metadata keys.
+The next 10,572 records store each identity's half-open image-key range. Image
+records are keys 1 through 490,623; their scalar `IRHeader.label` is the
+training identity. The validator checks that ranges are contiguous and every
+image label agrees with its range.
 
-`preprocess_image` converts to RGB, resizes to 112 × 112, and returns float32
-pixels in `[-1, 1]`. Evaluation uses only these deterministic operations.
-Training can additionally flip horizontally and apply mild brightness and
-contrast variation. `make_tf_dataset` yields `(image, identity)` batches in
-TensorFlow NHWC format, with optional deterministic shuffling and prefetching.
-The training/validation helper is identity-disjoint: all images for selected
-validation identities are excluded from training. LFW, CFP and AgeDB `.bin`
-files are not included in this training dataset reader.
+`train.lst` rows have fields `flag, source path, identity, ...`; there is no
+record key column. Its row order is not the RecordIO order: a full comparison
+found 479,183 label mismatches across the 490,623 image records. The reader
+therefore parses it for diagnostics only and never assigns an identity from a
+list row. The record header and metadata ranges provide the validated label
+mapping.
 
 ## Commands
 
-From the repository root:
-
 ```bash
-python -m src.recognition.dataset --samples 32
-python -m src.recognition.dataset --samples 32 --show
-python -m unittest discover -s tests -p 'test_recognition_dataset.py'
+.venv-1/bin/python -m src.recognition.dataset --samples 32
+.venv-1/bin/python -m src.recognition.dataset --samples 32 --show
+.venv-1/bin/python -m src.recognition.dataset --validate-all \
+  --report /tmp/webface-validation.json
+.venv-1/bin/python -m unittest discover -s tests -p 'test_recognition_dataset.py' -v
 ```
 
-The first command reports indexed record and identity counts, a sample decode
-count, sample sizes/channels, and sample labels. The second displays a labeled
-face grid. To inspect a different directory, add `--root PATH`.
-
-No dependency was added. The reader uses Pillow and NumPy, both already listed
-in `requirements.txt`. It avoids MXNet, whose 1.9.1 release is incompatible
-with Python 3.14.
+The supplied files report 501,196 indexed records, 490,623 labeled image
+records, 10,573 unlabeled metadata records, and 10,572 identities. The image
+distribution is 2–802 images per identity (mean about 46.41). A full decode
+pass is intentionally explicit because it reads all image payloads.

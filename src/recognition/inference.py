@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +51,8 @@ class FaceRecognizer:
         return self.embed_array(preprocess_path(path))[0]
 
     def compare(self, image1: str | Path, image2: str | Path, threshold: float = 0.4) -> dict:
+        if not math.isfinite(threshold) or not -1.0 <= threshold <= 1.0:
+            raise ValueError("similarity threshold must be finite and within [-1, 1]")
         first, second = self.embed_path(image1), self.embed_path(image2)
         score = float(cosine_similarity(first, second))
         return {"similarity": score, "threshold": float(threshold), "match": score >= threshold, "checkpoint": self.checkpoint}

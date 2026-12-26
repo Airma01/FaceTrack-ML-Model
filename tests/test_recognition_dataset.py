@@ -14,12 +14,13 @@ _MAGIC = b"\x0a\x23\xd7\xce"
 
 def _fixture(root):
     blobs = []
-    for key, color in enumerate(((255, 0, 0), (0, 255, 0), (0, 0, 255)), 1):
+    for key, (color, label) in enumerate((((255, 0, 0), 10), ((0, 255, 0), 20), ((0, 0, 255), 20)), 1):
         stream = io.BytesIO()
         Image.new("RGB", (9, 7), color).save(stream, format="JPEG")
         payload = stream.getvalue()
-        header = _MAGIC + struct.pack("<IfQQ", len(payload) + 16, 0.0, key << 32, 0) + b"\0" * 4
-        blobs.append(header + payload)
+        header = _MAGIC + struct.pack("<I", 24 + len(payload)) + struct.pack("<IfQQ", 0, float(label), key, 0)
+        blob = header + payload
+        blobs.append(blob + b"\0" * ((-len(blob)) % 4))
     (root / "train.rec").write_bytes(b"".join(blobs))
     offsets = np.cumsum([0] + [len(x) for x in blobs[:-1]])
     (root / "train.idx").write_text("".join(f"{i + 1}\t{o}\n" for i, o in enumerate(offsets)), encoding="ascii")
@@ -80,6 +81,52 @@ class RecognitionDatasetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             with self.assertRaisesRegex(FileNotFoundError, "train.rec"):
                 WebFaceRecordDataset(Path(empty))
+
+    def test_recordio_headers_override_unkeyed_list_order_and_ranges_validate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            blobs = []
+            entries = []
+            offset = 0
+
+            def add_record(key, flag, header_label, payload):
+                nonlocal offset
+                blob = _MAGIC + struct.pack("<I", 24 + len(payload)) + struct.pack("<IfQQ", flag, header_label, key, 0) + payload
+                blob += b"\0" * ((-len(blob)) % 4)
+                blobs.append(blob)
+                entries.append((key, offset))
+                offset += len(blob)
+
+            for key, label in enumerate((0, 0, 1, 1), 1):
+                stream = io.BytesIO()
+                Image.new("RGB", (8, 8), (label * 100, key, 40)).save(stream, format="JPEG")
+                add_record(key, 0, float(label), stream.getvalue())
+            add_record(0, 2, 0.0, struct.pack("<ff", 5.0, 7.0))
+            add_record(5, 2, 0.0, struct.pack("<ff", 1.0, 3.0))
+            add_record(6, 2, 0.0, struct.pack("<ff", 3.0, 5.0))
+            (root / "train.rec").write_bytes(b"".join(blobs))
+            (root / "train.idx").write_text("".join(f"{k}\t{o}\n" for k, o in entries), encoding="ascii")
+            # This row order is intentionally wrong and has no RecordIO key column.
+            (root / "train.lst").write_text("0\t/a.jpg\t1\n0\t/b.jpg\t1\n0\t/c.jpg\t0\n0\t/d.jpg\t0\n", encoding="utf-8")
+            (root / "property").write_text("2,112,112\n7\n", encoding="ascii")
+
+            ds = WebFaceRecordDataset(root)
+            self.assertEqual(ds.load_image(0)[1], 0)
+            self.assertEqual(ds.load_image(2)[1], 1)
+            self.assertEqual(ds.integrity["lst_row_order_label_mismatches"], 4)
+            report = ds.validate_all()
+            self.assertEqual(report["valid_images"], 4)
+            self.assertEqual(report["corrupted_images"], 0)
+            self.assertEqual(report["unique_identities"], 2)
+            self.assertEqual(report["identity_image_distribution"], {"min": 2, "max": 2, "mean": 2.0})
+
+    def test_duplicate_record_keys_are_reported(self):
+        idx = self.root / "train.idx"
+        idx.write_text("1\t0\n2\t100\n2\t200\n", encoding="ascii")
+        dataset = WebFaceRecordDataset(self.root, strict=False)
+        report = dataset.validate_all()
+        self.assertEqual(report["duplicate_keys"], 1)
+        self.assertGreater(report["invalid_or_missing_index_mappings"], 0)
 
 
 if __name__ == "__main__":

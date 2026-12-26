@@ -30,10 +30,32 @@ def _epoch(model, head, data, optimizer=None, mixed_precision=False):
             loss = tf.reduce_mean(tf.keras.losses.sparse_categorical_crossentropy(labels, logits, from_logits=True))
             if model.losses:
                 loss += tf.add_n(model.losses)
+            scale_api = None
+            if training and mixed_precision:
+                if hasattr(optimizer, "scale_loss"):
+                    # Keras 3 / current TensorFlow. This call must be recorded
+                    # by the active tape or the scaled loss has no gradient.
+                    tape_loss = optimizer.scale_loss(loss)
+                    scale_api = "keras3"
+                elif hasattr(optimizer, "get_scaled_loss"):
+                    # Older tf.keras LossScaleOptimizer API.
+                    tape_loss = optimizer.get_scaled_loss(loss)
+                    scale_api = "legacy"
+                else:
+                    raise TypeError("Mixed precision requires a TensorFlow LossScaleOptimizer")
+            else:
+                tape_loss = loss
         if training:
-            grads = tape.gradient(optimizer.scale_loss(loss) if mixed_precision else loss, model.trainable_variables + head.trainable_variables)
             variables = model.trainable_variables + head.trainable_variables
-            optimizer.apply_gradients((g, v) for g, v in zip(grads, variables) if g is not None)
+            grads = tape.gradient(tape_loss, variables)
+            if scale_api == "legacy":
+                if not hasattr(optimizer, "get_unscaled_gradients"):
+                    raise TypeError("Legacy loss scaling optimizer is missing get_unscaled_gradients()")
+                grads = optimizer.get_unscaled_gradients(grads)
+            missing = [getattr(variable, "path", variable.name) for gradient, variable in zip(grads, variables) if gradient is None]
+            if missing:
+                raise RuntimeError("Disconnected trainable variables have no gradient: " + ", ".join(missing))
+            optimizer.apply_gradients(zip(grads, variables))
         predicted = tf.argmax(logits, axis=1, output_type=labels.dtype)
         n = int(tf.shape(labels)[0].numpy())
         loss_sum += float(loss.numpy()) * n

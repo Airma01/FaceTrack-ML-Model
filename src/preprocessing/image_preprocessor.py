@@ -32,6 +32,42 @@ def resize_image(image: np.ndarray, target_size: int) -> np.ndarray:
     )
 
 
+def letterbox_image(
+    image: np.ndarray,
+    target_size: int,
+    color: tuple[int, int, int] = (0, 0, 0),
+) -> tuple[np.ndarray, dict]:
+    """Resize an RGB image without changing aspect ratio and center-pad it.
+
+    The returned metadata matches `src.inference.detect.map_boxes_to_original`.
+    This is an additive helper for detection inference; detection training and
+    its model are unchanged.
+    """
+    if target_size <= 0:
+        raise ValueError("target_size must be positive")
+    if image.ndim != 3 or image.shape[2] != 3 or image.shape[0] <= 0 or image.shape[1] <= 0:
+        raise ValueError("image must have non-empty HxWx3 shape")
+    orig_h, orig_w = image.shape[:2]
+    scale = min(target_size / orig_w, target_size / orig_h)
+    resized_w = max(1, min(target_size, int(round(orig_w * scale))))
+    resized_h = max(1, min(target_size, int(round(orig_h * scale))))
+    resized = cv2.resize(image, (resized_w, resized_h), interpolation=cv2.INTER_LINEAR)
+    pad_left = (target_size - resized_w) // 2
+    pad_top = (target_size - resized_h) // 2
+    canvas = np.empty((target_size, target_size, 3), dtype=image.dtype)
+    canvas[...] = color
+    canvas[pad_top:pad_top + resized_h, pad_left:pad_left + resized_w] = resized
+    meta = {
+        "scale": scale,
+        "pad_left": pad_left,
+        "pad_top": pad_top,
+        "orig_w": orig_w,
+        "orig_h": orig_h,
+        "letterbox": True,
+    }
+    return canvas, meta
+
+
 def scale_boxes(
     boxes: List[BoundingBox],
     scale_x: float,

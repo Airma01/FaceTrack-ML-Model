@@ -9,10 +9,20 @@ import numpy as np
 import config
 from src.data.dataset_loader import FaceDetectionDataset
 from src.preprocessing.annotation_parser import BoundingBox
-from src.preprocessing.image_preprocessor import resize_with_boxes
+from src.preprocessing.image_preprocessor import letterbox_image, resize_with_boxes
 
 
 class BoundingBoxPreprocessingTests(unittest.TestCase):
+    def test_letterbox_preserves_aspect_ratio_and_detector_metadata(self):
+        image = np.zeros((40, 80, 3), dtype=np.uint8)
+        boxed, meta = letterbox_image(image, 320)
+        self.assertEqual(boxed.shape, (320, 320, 3))
+        self.assertEqual(meta["orig_w"], 80)
+        self.assertEqual(meta["orig_h"], 40)
+        self.assertAlmostEqual(meta["scale"], 4.0)
+        self.assertEqual(meta["pad_left"], 0)
+        self.assertEqual(meta["pad_top"], 80)
+
     def test_resize_applies_expected_independent_coordinate_scales(self):
         image = np.zeros((40, 80, 3), dtype=np.uint8)
         box = BoundingBox(x=10, y=5, w=20, h=10)

@@ -4,27 +4,40 @@
 .venv*/
 venv/
 __pycache__/
+**/__pycache__/
 *.py[cod]
 
-# Original WIDER FACE datasets
-datasets/original/WIDER_FACE/WIDER_train/
-datasets/original/WIDER_FACE/WIDER_val/
+# Temporary/editor files
+*.tmp
+*.temp
+*.swp
+*.swo
+*.log
+.DS_Store
+
+# Original datasets
+datasets/original/WIDER_FACE/
+datasets/original/faces_webface_112x112/
 
 # Original AFLW2000 dataset
 datasets/original/AFLW2000/image*.jpg
 datasets/original/AFLW2000/image*.mat
-datasets/original/AFLW2000/Code/
-datasets/original/face_webface_112x112/
-datasets/original/faces_webface_112x112/
+*.mexw64
 
 # Processed datasets
 datasets/processed/
 
 # Model checkpoints
 checkpoints/
+*.keras
+*.weights.h5
+*.ckpt
+*.ckpt-*
+*.index
 
 # Training results
 results/
+logs/
 
 # Jupyter notebooks
 .ipynb_checkpoints/
@@ -32,6 +45,3 @@ results/
 # IDE
 .vscode/
 .idea/
-
-# Operating system
-.DS_Store
