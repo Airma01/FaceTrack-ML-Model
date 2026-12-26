@@ -14,6 +14,8 @@ datasets/original/WIDER_FACE/WIDER_val/
 datasets/original/AFLW2000/image*.jpg
 datasets/original/AFLW2000/image*.mat
 datasets/original/AFLW2000/Code/
+datasets/original/face_webface_112x112/
+datasets/original/faces_webface_112x112/
 
 # Processed datasets
 datasets/processed/
