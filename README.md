@@ -83,7 +83,11 @@ does not use `list_attr_celeba.csv` as identity labels. Current checkout files
 are under `datasets/original/celebA/`; the images are nested at
 `img_align_celeba/img_align_celeba/`. The available `list_eval_partition.csv`
 contains image partitions only. Since `identity_CelebA.txt` is not currently
-present, do not run real identity training until that file is added.
+present, do not run real identity training until that file is added. The
+CelebA project page says identity annotations are released upon request for
+research purposes; request them from the CUHK Multimedia Laboratory through
+the [official CelebA page](https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html).
+Do not substitute the attribute annotation file.
 
 ### Local setup and preparation
 
@@ -109,10 +113,14 @@ python -m src.recognition_v2.data \
 
 The command writes `train.csv`, `validation.csv`, `test.csv`, and
 `dataset_report.json`. Every record contains the image filename, original
-identity, and a training class index (blank for held-out identities). The
+identity, and a zero-based label local to that split. Labels are consistent
+within each split; held-out labels do not refer to training classifier classes.
+The preparer rejects identity overlap and chooses exactly the requested total
+only when all split capacity and per-identity constraints are met. The
 pipeline decodes to RGB, resizes to 112×112, scales values to [-1, 1],
 parallelizes decode, batches, and prefetches. `--cache` enables an in-memory
-TensorFlow cache; for 50K images, use it only when RAM allows.
+TensorFlow cache and is off by default. Do not enable it for all 50K images
+unless measured RAM headroom is sufficient.
 
 ### Smoke test and training
 
@@ -137,8 +145,12 @@ Use `tensorboard --logdir checkpoints/recognition_v2` to inspect logs.
 Training loss and accuracy are ArcFace identity-classification metrics over
 training identities. Validation loss and accuracy are pairwise verification
 metrics over held-out identities; the validation loss drives checkpoint
-selection, early stopping, and learning-rate reduction. The verification
-threshold must still be calibrated on an appropriate held-out set.
+selection, early stopping, and learning-rate reduction. Validation pair
+sampling is seeded, balanced between same and different identity pairs, and
+stratified across held-out identities. Each epoch records a validation
+calibrated threshold and balanced accuracy in `history.json`; tune the pair
+budget with `--pairs-per-identity`. The test split is never used for threshold
+calibration.
 
 ### Inference
 

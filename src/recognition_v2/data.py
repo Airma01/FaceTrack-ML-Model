@@ -39,9 +39,10 @@ def read_identity_annotations(path: str | Path, allow_duplicate_records: bool = 
 
 def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_dir: str | Path, target_images: int = 50000, seed: int = 42, min_per_identity: int = 2, validation_fraction: float = 0.1, test_fraction: float = 0.1) -> dict:
     image_dir, output_dir = Path(image_dir), Path(output_dir)
-    if min_per_identity < 2 or validation_fraction <= 0 or test_fraction <= 0 or validation_fraction + test_fraction >= 1:
+    if target_images < 5 * min_per_identity or min_per_identity < 2 or validation_fraction <= 0 or test_fraction <= 0 or validation_fraction + test_fraction >= 1:
         raise ValueError("Need at least two images per identity and valid nonzero split fractions")
     rows = read_identity_annotations(identity_file, allow_duplicate_records=True)
+    annotation_records = len(rows)
     counts = Counter(name for name, _ in rows)
     duplicates = sum(n - 1 for n in counts.values() if n > 1)
     rows = list(dict.fromkeys(rows))
@@ -66,17 +67,42 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
         raise ValueError(f"Only {sum(len(v) for v in eligible.values())} valid images have >= {min_per_identity} images per identity; cannot select {target_images}")
     rng = random.Random(seed)
     identities = sorted(eligible)
-    rng.shuffle(identities)
-    n_train = max(1, int(len(identities) * (1 - validation_fraction - test_fraction)))
-    n_val = max(1, int(len(identities) * validation_fraction))
-    if n_train + n_val >= len(identities):
-        n_train = len(identities) - 2
-        n_val = 1
-    if n_train < 1:
-        raise ValueError("Not enough eligible identities to create three identity-disjoint splits")
-    split_ids = {"train": set(identities[:n_train]), "validation": set(identities[n_train:n_train + n_val]), "test": set(identities[n_train + n_val:])}
-    if min(map(len, split_ids.values())) == 0:
-        raise ValueError("Not enough eligible identities to create three identity-disjoint splits")
+    if len(identities) < 5:
+        raise ValueError("Need at least five eligible identities for two training, two validation, and one test identity")
+    target_counts = {
+        "validation": max(2 * min_per_identity, int(target_images * validation_fraction)),
+        "test": max(min_per_identity, int(target_images * test_fraction)),
+    }
+    target_counts["train"] = target_images - target_counts["validation"] - target_counts["test"]
+    if target_counts["train"] < 2 * min_per_identity:
+        raise ValueError("Target image count is too small for split fractions and minimum per-identity samples")
+    split_ids = None
+    best_capacity = {"train": 0, "validation": 0, "test": 0}
+    best_score = -1.0
+    n_train = min(max(2, int(len(identities) * (1 - validation_fraction - test_fraction))), len(identities) - 3)
+    n_val = min(max(2, int(len(identities) * validation_fraction)), len(identities) - n_train - 1)
+    for _ in range(128):
+        shuffled = list(identities)
+        rng.shuffle(shuffled)
+        candidate = {
+            "train": set(shuffled[:n_train]),
+            "validation": set(shuffled[n_train:n_train + n_val]),
+            "test": set(shuffled[n_train + n_val:]),
+        }
+        capacity = {key: sum(len(eligible[identity]) for identity in ids) for key, ids in candidate.items()}
+        minimum = {key: len(candidate[key]) * min_per_identity for key in candidate}
+        if all(minimum[key] <= target_counts[key] <= capacity[key] for key in candidate):
+            split_ids = candidate
+            break
+        score = min(capacity[key] / target_counts[key] for key in capacity)
+        if score > best_score:
+            best_capacity = capacity
+            best_score = score
+    if split_ids is None:
+        raise ValueError(
+            f"No identity-disjoint split met exact image quotas after 128 seeded attempts; "
+            f"best split capacities were {best_capacity}, requested {target_counts}"
+        )
     splits = {key: [] for key in split_ids}
     for split, ids in split_ids.items():
         for identity in ids:
@@ -84,8 +110,6 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
             rng.shuffle(names)
             splits[split].extend((name, identity) for name in names)
     # Select exactly the requested total, preserving at least two samples per selected identity.
-    target_counts = {"train": int(target_images * (1 - validation_fraction - test_fraction)), "validation": int(target_images * validation_fraction)}
-    target_counts["test"] = target_images - sum(target_counts.values())
     selected = {}
     for split, records in splits.items():
         rng.shuffle(records)
@@ -102,15 +126,19 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
         if len(records) < count:
             raise ValueError(f"Split {split} has only {len(records)} valid images for {count} requested")
         selected[split] = base + extras[:count - len(base)]
-    image_labels = {identity: i for i, identity in enumerate(sorted(split_ids["train"]))}
+    image_labels = {
+        split: {identity: i for i, identity in enumerate(sorted(ids))}
+        for split, ids in split_ids.items()
+    }
     output_dir.mkdir(parents=True, exist_ok=True)
     for split, records in selected.items():
         with (output_dir / f"{split}.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(("image", "identity", "label"))
-            writer.writerows((name, identity, image_labels.get(identity, "")) for name, identity in sorted(records))
+            writer.writerows((name, identity, image_labels[split][identity]) for name, identity in sorted(records))
     stats = {
-        "annotation_records": len(rows),
+        "annotation_records": annotation_records,
+        "unique_annotation_records": len(rows),
         "valid_images": len(candidates),
         "missing_images": len(missing),
         "corrupt_images": len(corrupt),
@@ -124,6 +152,8 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
         },
         "selected": {k: len(v) for k, v in selected.items()},
         "split_identities": {k: len(v) for k, v in split_ids.items()},
+        "split_identity_sets": {k: sorted(v) for k, v in split_ids.items()},
+        "split_label_scope": "labels are zero-based and local to each split",
         "seed": seed,
         "image_size": [112, 112],
         "image_color": "RGB",
