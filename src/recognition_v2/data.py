@@ -1,0 +1,148 @@
+"""CelebA identity annotation parsing and reproducible manifest preparation."""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import random
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from PIL import Image, UnidentifiedImageError
+
+
+def read_identity_annotations(path: str | Path, allow_duplicate_records: bool = False) -> list[tuple[str, str]]:
+    """Parse CelebA identity_CelebA.txt rows (filename identity_id)."""
+    rows = []
+    seen = {}
+    for line_no, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) != 2:
+            raise ValueError(f"Invalid identity annotation row {line_no}: expected filename and identity")
+        name, identity = fields
+        if Path(name).name != name:
+            raise ValueError(f"Unsafe image filename in row {line_no}: {name}")
+        if not identity.isdigit() or int(identity) < 1:
+            raise ValueError(f"Invalid identity in row {line_no}: {identity}")
+        if name in seen:
+            if seen[name] != identity:
+                raise ValueError(f"Conflicting identity annotation for {name} in row {line_no}")
+            if not allow_duplicate_records:
+                raise ValueError(f"Duplicate image record in row {line_no}: {name}")
+        else:
+            seen[name] = identity
+        rows.append((name, identity))
+    return rows
+
+
+def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_dir: str | Path, target_images: int = 50000, seed: int = 42, min_per_identity: int = 2, validation_fraction: float = 0.1, test_fraction: float = 0.1) -> dict:
+    image_dir, output_dir = Path(image_dir), Path(output_dir)
+    if min_per_identity < 2 or validation_fraction <= 0 or test_fraction <= 0 or validation_fraction + test_fraction >= 1:
+        raise ValueError("Need at least two images per identity and valid nonzero split fractions")
+    rows = read_identity_annotations(identity_file, allow_duplicate_records=True)
+    counts = Counter(name for name, _ in rows)
+    duplicates = sum(n - 1 for n in counts.values() if n > 1)
+    rows = list(dict.fromkeys(rows))
+    candidates, missing, corrupt = [], [], []
+    for name, identity in rows:
+        path = image_dir / name
+        if not path.is_file():
+            missing.append(name)
+            continue
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except (OSError, UnidentifiedImageError, ValueError):
+            corrupt.append(name)
+            continue
+        candidates.append((name, identity))
+    by_identity = defaultdict(list)
+    for name, identity in candidates:
+        by_identity[identity].append(name)
+    eligible = {i: names for i, names in by_identity.items() if len(names) >= min_per_identity}
+    if sum(len(v) for v in eligible.values()) < target_images:
+        raise ValueError(f"Only {sum(len(v) for v in eligible.values())} valid images have >= {min_per_identity} images per identity; cannot select {target_images}")
+    rng = random.Random(seed)
+    identities = sorted(eligible)
+    rng.shuffle(identities)
+    n_train = max(1, int(len(identities) * (1 - validation_fraction - test_fraction)))
+    n_val = max(1, int(len(identities) * validation_fraction))
+    if n_train + n_val >= len(identities):
+        n_train = len(identities) - 2
+        n_val = 1
+    if n_train < 1:
+        raise ValueError("Not enough eligible identities to create three identity-disjoint splits")
+    split_ids = {"train": set(identities[:n_train]), "validation": set(identities[n_train:n_train + n_val]), "test": set(identities[n_train + n_val:])}
+    if min(map(len, split_ids.values())) == 0:
+        raise ValueError("Not enough eligible identities to create three identity-disjoint splits")
+    splits = {key: [] for key in split_ids}
+    for split, ids in split_ids.items():
+        for identity in ids:
+            names = list(eligible[identity])
+            rng.shuffle(names)
+            splits[split].extend((name, identity) for name in names)
+    # Select exactly the requested total, preserving at least two samples per selected identity.
+    target_counts = {"train": int(target_images * (1 - validation_fraction - test_fraction)), "validation": int(target_images * validation_fraction)}
+    target_counts["test"] = target_images - sum(target_counts.values())
+    selected = {}
+    for split, records in splits.items():
+        rng.shuffle(records)
+        minimum = defaultdict(list)
+        for name, identity in records:
+            if len(minimum[identity]) < min_per_identity:
+                minimum[identity].append((name, identity))
+        base = [item for group in minimum.values() for item in group]
+        if len(base) > target_counts[split]:
+            raise ValueError(f"Split {split} needs {len(base)} images to retain {min_per_identity} per identity, above its {target_counts[split]} target")
+        base_names = {name for name, _ in base}
+        extras = [item for item in records if item[0] not in base_names]
+        count = target_counts[split]
+        if len(records) < count:
+            raise ValueError(f"Split {split} has only {len(records)} valid images for {count} requested")
+        selected[split] = base + extras[:count - len(base)]
+    image_labels = {identity: i for i, identity in enumerate(sorted(split_ids["train"]))}
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for split, records in selected.items():
+        with (output_dir / f"{split}.csv").open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("image", "identity", "label"))
+            writer.writerows((name, identity, image_labels.get(identity, "")) for name, identity in sorted(records))
+    stats = {
+        "annotation_records": len(rows),
+        "valid_images": len(candidates),
+        "missing_images": len(missing),
+        "corrupt_images": len(corrupt),
+        "duplicate_records": duplicates,
+        "unique_identities": len(by_identity),
+        "eligible_identities": len(eligible),
+        "images_per_identity": {
+            "min": min(map(len, by_identity.values()), default=0),
+            "max": max(map(len, by_identity.values()), default=0),
+            "mean": (sum(map(len, by_identity.values())) / len(by_identity)) if by_identity else 0,
+        },
+        "selected": {k: len(v) for k, v in selected.items()},
+        "split_identities": {k: len(v) for k, v in split_ids.items()},
+        "seed": seed,
+        "image_size": [112, 112],
+        "image_color": "RGB",
+        "identity_source": str(Path(identity_file)),
+    }
+    (output_dir / "dataset_report.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+    return stats
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--images", type=Path, required=True)
+    parser.add_argument("--identity-file", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=Path("datasets/processed/celeba_recognition_v2"))
+    parser.add_argument("--target-images", type=int, default=50000)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    print(json.dumps(prepare_manifests(args.images, args.identity_file, args.output, args.target_images, args.seed), indent=2))
+
+
+if __name__ == "__main__":
+    main()

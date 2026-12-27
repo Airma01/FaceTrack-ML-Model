@@ -68,3 +68,107 @@ them for recognition; this is not landmark alignment. See
 training/resume, benchmark evaluation, inference, security, and integration
 details. Synthetic tests verify execution only and do not establish
 real-world recognition accuracy.
+
+## Recognition V2: CelebA identity training
+
+`src/recognition_v2/` is a separate, from-scratch TensorFlow implementation. It
+uses a small residual CNN with a 512-value L2-normalized embedding and an
+ArcFace margin head. The detector and the older recognition code are separate.
+
+### Dataset structure and current availability
+
+The preparation command expects the CelebA image directory and the official
+`identity_CelebA.txt` file, whose rows are `image_filename identity_id`. It
+does not use `list_attr_celeba.csv` as identity labels. Current checkout files
+are under `datasets/original/celebA/`; the images are nested at
+`img_align_celeba/img_align_celeba/`. The available `list_eval_partition.csv`
+contains image partitions only. Since `identity_CelebA.txt` is not currently
+present, do not run real identity training until that file is added.
+
+### Local setup and preparation
+
+Install dependencies in the project's virtual environment (TensorFlow 2.16+
+and Pillow are required), then inspect available compute:
+
+```bash
+nproc
+grep MemTotal /proc/meminfo
+python -c 'import tensorflow as tf; print("GPUs", tf.config.list_physical_devices("GPU"))'
+```
+
+Prepare exactly 50,000 valid images with a fixed seed and identity-disjoint
+splits:
+
+```bash
+python -m src.recognition_v2.data \
+  --images datasets/original/celebA/img_align_celeba/img_align_celeba \
+  --identity-file datasets/original/celebA/identity_CelebA.txt \
+  --output datasets/processed/celeba_recognition_v2 \
+  --target-images 50000 --seed 42
+```
+
+The command writes `train.csv`, `validation.csv`, `test.csv`, and
+`dataset_report.json`. Every record contains the image filename, original
+identity, and a training class index (blank for held-out identities). The
+pipeline decodes to RGB, resizes to 112×112, scales values to [-1, 1],
+parallelizes decode, batches, and prefetches. `--cache` enables an in-memory
+TensorFlow cache; for 50K images, use it only when RAM allows.
+
+### Smoke test and training
+
+After manifests exist, run a short CPU-friendly smoke training run (8-image
+batches, one epoch, up to 64 training images):
+
+```bash
+python -m src.recognition_v2.train \
+  --train-manifest datasets/processed/celeba_recognition_v2/train.csv \
+  --validation-manifest datasets/processed/celeba_recognition_v2/validation.csv \
+  --image-root datasets/original/celebA/img_align_celeba/img_align_celeba \
+  --output checkpoints/recognition_v2 --run-name local-smoke \
+  --batch-size 8 --epochs 1 --max-train-samples 64 --seed 42
+```
+
+Remove `--max-train-samples 64`, increase batch size and epochs, and choose a
+new run name for a full training job. `--resume` restores the latest checkpoint
+for that run; `--epochs` is the desired total epoch count. Checkpoints, history,
+and TensorBoard events go under `checkpoints/recognition_v2/<run-name>/`.
+Use `tensorboard --logdir checkpoints/recognition_v2` to inspect logs.
+
+Training loss and accuracy are ArcFace identity-classification metrics over
+training identities. Validation loss and accuracy are pairwise verification
+metrics over held-out identities; the validation loss drives checkpoint
+selection, early stopping, and learning-rate reduction. The verification
+threshold must still be calibrated on an appropriate held-out set.
+
+### Inference
+
+`FaceRecognizerV2` loads the model variables from a TensorFlow checkpoint
+prefix. Pass RGB float images in the same [-1, 1] range and 112×112 format used
+by the pipeline:
+
+```python
+from src.recognition_v2.inference import FaceRecognizerV2
+
+recognizer = FaceRecognizerV2(
+    "checkpoints/recognition_v2/local-smoke/latest/ckpt-1"
+)
+embedding = recognizer.embed(face_rgb_batch)  # shape: (batch, 512)
+result = recognizer.verify(face_a, face_b, threshold=0.4)
+```
+
+The cosine threshold is configurable and needs calibration for the intended
+data. A random initialization or one-epoch smoke run is not production-ready.
+
+### Google Colab
+
+Use the same modules and commands in Colab. Mount Drive or upload the data,
+then supply its actual image and annotation paths through `--images`,
+`--identity-file`, and `--output`; supply manifest and image paths to the
+training CLI. Checkpoint and history locations are selected with `--output`
+and `--run-name`, so no `/content` path is embedded in the implementation.
+
+### Recognition V2 tests
+
+```bash
+python -m unittest tests.recognition.test_recognition_v2 -v
+```
