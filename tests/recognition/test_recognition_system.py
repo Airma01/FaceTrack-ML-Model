@@ -185,11 +185,12 @@ class RecognitionSystemTests(unittest.TestCase):
         self.assertEqual(report["accuracy_mean"], 1.0)
         self.assertEqual(report["num_pairs"], 8)
         self.assertEqual(report["tar_at_far"]["0.01"], 1.0)
+        self.assertEqual(report["eer"], 0.0)
 
     def test_small_training_checkpoint_inference_registration(self):
         args = build_parser().parse_args([
             "--dataset", str(self.root), "--epochs", "1", "--batch-size", "4",
-            "--embedding-dim", "512", "--width", "0.125", "--workers", "1",
+            "--embedding-dim", "512", "--backbone", "legacy", "--width", "0.125", "--workers", "1",
             "--device", "cpu", "--validation-fraction", "0.5",
             "--checkpoint-dir", str(self.root / "checkpoints"), "--run-name", "tiny-smoke",
         ])

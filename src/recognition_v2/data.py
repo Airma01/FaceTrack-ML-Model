@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
+import os
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -37,6 +39,51 @@ def read_identity_annotations(path: str | Path, allow_duplicate_records: bool = 
     return rows
 
 
+def _resolve_image_dir(image_dir: Path, rows: list[tuple[str, str]]) -> Path:
+    """Resolve a nested image directory by matching a bounded annotation sample."""
+    probe = {name for name, _ in rows[:64]}
+    if not probe or sum((image_dir / name).is_file() for name in probe):
+        return image_dir
+
+    best_dir, best_matches = image_dir, 0
+    for current, _, filenames in os.walk(image_dir):
+        matches = len(probe.intersection(filenames))
+        if matches > best_matches:
+            best_dir, best_matches = Path(current), matches
+            if matches == len(probe):
+                break
+    return best_dir if best_matches else image_dir
+
+
+def _allocate_identity_counts(target_counts: dict[str, int], available: int, average_images: float, min_per_identity: int) -> dict[str, int]:
+    minimums = {
+        "train": max(2, math.ceil(target_counts["train"] / average_images)),
+        "validation": max(2, math.ceil(target_counts["validation"] / average_images)),
+        "test": max(1, math.ceil(target_counts["test"] / average_images)),
+    }
+    maximums = {split: count // min_per_identity for split, count in target_counts.items()}
+    if any(maximums[split] < minimum for split, minimum in minimums.items()):
+        raise ValueError("Image quotas are too small for the minimum identities per split")
+
+    minimum_budget = sum(minimums.values())
+    target_budget = max(minimum_budget, math.ceil(sum(target_counts.values()) / average_images * 1.25))
+    budget = min(available, sum(maximums.values()), target_budget)
+    if budget < minimum_budget:
+        raise ValueError("Not enough eligible identities for disjoint train, validation, and test splits")
+
+    allocation = minimums.copy()
+    while sum(allocation.values()) < budget:
+        available_splits = [split for split in target_counts if allocation[split] < maximums[split]]
+        if not available_splits:
+            break
+        split = max(
+            available_splits,
+            key=lambda key: target_counts[key] / sum(target_counts.values()) - allocation[key] / budget,
+        )
+        allocation[split] += 1
+    return allocation
+
+
 def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_dir: str | Path, target_images: int = 50000, seed: int = 42, min_per_identity: int = 2, validation_fraction: float = 0.1, test_fraction: float = 0.1) -> dict:
     image_dir, output_dir = Path(image_dir), Path(output_dir)
     if target_images < 5 * min_per_identity or min_per_identity < 2 or validation_fraction <= 0 or test_fraction <= 0 or validation_fraction + test_fraction >= 1:
@@ -46,6 +93,7 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
     counts = Counter(name for name, _ in rows)
     duplicates = sum(n - 1 for n in counts.values() if n > 1)
     rows = list(dict.fromkeys(rows))
+    image_dir = _resolve_image_dir(image_dir, rows)
     candidates, missing, corrupt = [], [], []
     for name, identity in rows:
         path = image_dir / name
@@ -76,18 +124,25 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
     target_counts["train"] = target_images - target_counts["validation"] - target_counts["test"]
     if target_counts["train"] < 2 * min_per_identity:
         raise ValueError("Target image count is too small for split fractions and minimum per-identity samples")
+    total_eligible_images = sum(map(len, eligible.values()))
+    identity_counts = _allocate_identity_counts(
+        target_counts,
+        len(identities),
+        total_eligible_images / len(identities),
+        min_per_identity,
+    )
     split_ids = None
     best_capacity = {"train": 0, "validation": 0, "test": 0}
     best_score = -1.0
-    n_train = min(max(2, int(len(identities) * (1 - validation_fraction - test_fraction))), len(identities) - 3)
-    n_val = min(max(2, int(len(identities) * validation_fraction)), len(identities) - n_train - 1)
     for _ in range(128):
         shuffled = list(identities)
         rng.shuffle(shuffled)
+        n_train = identity_counts["train"]
+        n_val = identity_counts["validation"]
         candidate = {
             "train": set(shuffled[:n_train]),
             "validation": set(shuffled[n_train:n_train + n_val]),
-            "test": set(shuffled[n_train + n_val:]),
+            "test": set(shuffled[n_train + n_val:n_train + n_val + identity_counts["test"]]),
         }
         capacity = {key: sum(len(eligible[identity]) for identity in ids) for key, ids in candidate.items()}
         minimum = {key: len(candidate[key]) * min_per_identity for key in candidate}
@@ -145,6 +200,7 @@ def prepare_manifests(image_dir: str | Path, identity_file: str | Path, output_d
         "duplicate_records": duplicates,
         "unique_identities": len(by_identity),
         "eligible_identities": len(eligible),
+        "image_root": str(image_dir),
         "images_per_identity": {
             "min": min(map(len, by_identity.values()), default=0),
             "max": max(map(len, by_identity.values()), default=0),

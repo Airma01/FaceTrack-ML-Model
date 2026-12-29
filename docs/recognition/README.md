@@ -70,10 +70,13 @@ image-decode report is produced by `--validate-all`.
 
 The complete dataset is the default; the CLI has no silent subset option. The
 training command writes unique run directories and refuses to overwrite an
-existing run. `latest/` stores recoverable checkpoints; `best/` stores the
-checkpoint with the lowest validation loss. Checkpoints include the embedding
-model, ArcFace class weights, AdamW state, epoch, and early-stopping state.
-History and hardware details are written in the run directory.
+existing run. `latest/` stores recoverable checkpoints and a
+`latest_model.keras` embedding-only export; `best/` stores the
+lowest-validation-loss state and a `best_model.keras` embedding-only export.
+TensorFlow training checkpoints include the embedding model, ArcFace class
+weights, AdamW state, epoch, and early-stopping state. The `.keras` inference
+exports omit the ArcFace head. History and hardware details are written in the
+run directory.
 
 ```bash
 .venv-1/bin/python -m src.recognition.train \
@@ -89,9 +92,10 @@ Resume a run using its same run name and checkpoint directory:
   --run-name run-YYYYMMDD-HHMMSS --resume latest
 ```
 
-The default model uses widths 32/64/128/256 and one residual block per
-downsampling stage; use `--width` and four `--blocks` values to change its
-size/depth. ArcFace has one 512 × 10,572 class-weight matrix (about
+The default trainer builds the configured bottleneck IResNet50. Use
+`--backbone legacy` to select the preserved lightweight model; `--width` and
+four `--blocks` values apply to that legacy model only. ArcFace has one 512 ×
+10,572 class-weight matrix (about
 21.7 MB in float32); AdamW adds optimizer state, so the classifier is not the
 main memory cost. Batch activations dominate. The default batch size is 64;
 reduce it explicitly if a GPU runs out of memory. Mixed precision is enabled
@@ -99,11 +103,11 @@ only when requested and a GPU is detected.
 
 Suggested starting points:
 
-| Purpose | Device | Batch | Width | Epochs |
-| --- | --- | ---: | ---: | ---: |
-| CPU smoke run | CPU | 2–4 | 0.125 | 1 |
-| GPU smoke run | GPU | 16–32 | 0.25 | 1 |
-| Full local run | GPU preferred | 32–64 | 0.5 | 30 |
+| Purpose | Device | Batch | Backbone | Epochs |
+| --- | --- | ---: | --- | ---: |
+| Legacy CPU smoke run | CPU | 2–4 | `legacy` | 1 |
+| IResNet smoke run | GPU preferred | 2–8 | `iresnet50` | 1 |
+| Full local run | GPU preferred | 16–32 | `iresnet50` | 30 |
 
 The current machine reports an Intel i5-8365U, 8 logical CPUs, 14 GiB RAM,
 TensorFlow 2.22.0, and no CUDA GPU. A full 494k-image, multi-epoch run on this
@@ -116,7 +120,8 @@ The reader follows the InsightFace `.bin` layout: two little-endian int32
 image dimensions, then pairs of int32-length-prefixed encoded images followed
 by a one-byte same/different flag. Evaluation embeds each image, calculates
 cosine similarity, selects thresholds on other folds, and reports 10-fold
-accuracy, ROC FAR/TAR arrays, and TAR at FAR 0.001 and 0.01.
+accuracy, ROC FAR/TAR/FRR arrays, equal error rate (EER), and TAR at FAR
+0.001 and 0.01.
 
 ```bash
 .venv-1/bin/python -m src.recognition.evaluate \
@@ -184,3 +189,38 @@ run face detection and proper landmark alignment before using arbitrary photos.
 Performance,
 threshold, and attendance suitability remain unestablished until full training
 and real benchmark evaluation are complete.
+
+## IResNet50 and RetinaFace components
+
+`src/recognition/models/iresnet.py` now provides the project-selected
+TensorFlow bottleneck model with stage depths `[3, 4, 14, 3]`, bottleneck
+channels `[64, 128, 256, 512]`, expansion 4, a 3x3 stem, four residual stages,
+global average pooling, and a 512-D L2-normalized projection. The TensorFlow
+model has 33,585,536 trainable and non-trainable parameters. It uses random
+He initialization and has no pretrained recognition weights. This explicit
+bottleneck design differs from the common ArcFace IResNet50 implementation,
+which uses two-convolution IR basic blocks at those depths. The existing
+`src/recognition/train.py` now uses this bottleneck model by default. Pass
+`--backbone legacy` to continue an old lightweight-model run or reproduce the
+legacy checkpoint format.
+
+`src/preprocessing/face_alignment.py` uses the five ordered RetinaFace points
+(left eye, right eye, nose, left mouth, right mouth) and the documented
+ArcFace 112x112 reference template to estimate a similarity transform.
+`src/integration/face_pipeline.py` provides a separate RetinaFace-based
+inference pipeline. The existing custom detector path remains available and
+continues to use its documented box-crop adapter.
+
+The PyTorch adapter is isolated in `src/preprocessing/retinaface_detector.py`.
+It can load a local checkout of [biubug6/Pytorch_Retinaface](https://github.com/biubug6/Pytorch_Retinaface)
+and a local checkpoint; it never downloads either. The upstream repository
+licenses its source code under MIT, but does not clearly state a separate
+license for the pretrained checkpoint. Checkpoint loading therefore requires
+a caller-supplied verified license reference. No checkpoint has been selected
+or licensed yet. PyTorch is not installed in the current environment, so the
+real backend has not been executed here. The adapter uses the upstream model,
+PriorBox, decode, landmark decode, and CPU NMS interfaces. The optional
+PyTorch install must be done in an isolated environment and validated with
+the selected Python/runtime; the project base requirements remain unchanged.
+Synthetic adapter and alignment tests do not establish RetinaFace model
+accuracy.

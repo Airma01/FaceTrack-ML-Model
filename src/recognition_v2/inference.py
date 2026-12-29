@@ -21,13 +21,16 @@ def cosine_similarity(first, second) -> float:
 
 class FaceRecognizerV2:
     def __init__(self, checkpoint: str | Path, embedding_dim: int = 512, width: float = 0.5):
-        self.model = build_model(embedding_dim, width)
         path = str(checkpoint)
-        if Path(path + ".index").is_file():
+        if Path(path).suffix == ".keras":
+            self.model = tf.keras.models.load_model(path)
+            self.embedding_dim = self.model.embedding_dim
+        elif Path(path + ".index").is_file():
+            self.model = build_model(embedding_dim, width)
             tf.train.Checkpoint(model=self.model).restore(path).expect_partial()
+            self.embedding_dim = embedding_dim
         else:
-            raise FileNotFoundError(f"TensorFlow checkpoint not found: {path}.index")
-        self.embedding_dim = embedding_dim
+            raise FileNotFoundError(f"TensorFlow checkpoint or .keras model not found: {path}")
 
     def embed(self, image_batch) -> np.ndarray:
         x = tf.convert_to_tensor(image_batch, dtype=tf.float32)

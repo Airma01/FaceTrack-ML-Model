@@ -33,6 +33,9 @@ def verification_metrics(similarities, same, folds: int = 10, far_targets=(1e-3,
     positives = scores[labels]
     roc_far = np.array([(negatives >= t).mean() for t in thresholds])
     roc_tar = np.array([(positives >= t).mean() for t in thresholds])
+    roc_frr = 1.0 - roc_tar
+    eer_index = int(np.argmin(np.abs(roc_far - roc_frr)))
+    eer = float((roc_far[eer_index] + roc_frr[eer_index]) / 2.0)
     tar_at_far = {}
     for target in far_targets:
         eligible = roc_far <= target
@@ -43,6 +46,9 @@ def verification_metrics(similarities, same, folds: int = 10, far_targets=(1e-3,
         "fold_accuracies": accuracies,
         "roc_far": roc_far.tolist(),
         "roc_tar": roc_tar.tolist(),
+        "roc_frr": roc_frr.tolist(),
+        "eer": eer,
+        "eer_threshold": float(thresholds[eer_index]),
         "tar_at_far": tar_at_far,
         "num_pairs": int(len(scores)),
         "num_same": int(labels.sum()),

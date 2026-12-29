@@ -154,6 +154,11 @@ def train(args):
     if sum(count >= 2 for count in validation_counts.values()) < 1 or len(validation_identities) < 2:
         raise ValueError("Validation needs at least two identities and two images for at least one identity")
     val_ds = load_manifest(args.validation_manifest, args.image_root, False, args.batch_size, args.seed, args.cache)
+    test_ds = (
+        load_manifest(args.test_manifest, args.image_root, False, args.batch_size, args.seed, args.cache)
+        if args.test_manifest is not None
+        else None
+    )
     if args.max_train_samples < 0:
         raise ValueError("max_train_samples cannot be negative")
     classes = len(train_identities)
@@ -187,6 +192,17 @@ def train(args):
     latest = tf.train.CheckpointManager(ckpt, str(run / "latest"), max_to_keep=3)
     best = tf.train.CheckpointManager(ckpt, str(run / "best"), max_to_keep=1)
     run.mkdir(parents=True, exist_ok=True)
+    training_config = {
+        key: str(value) if isinstance(value, Path) else value
+        for key, value in vars(args).items()
+    }
+    training_config["initialization"] = "random"
+    training_config["devices"] = [
+        device.name for device in tf.config.list_logical_devices("GPU")
+    ] or ["CPU"]
+    (run / "training_config.json").write_text(
+        json.dumps(training_config, indent=2) + "\n", encoding="utf-8"
+    )
     if args.resume:
         if not latest.latest_checkpoint:
             raise FileNotFoundError(f"No checkpoint to resume in {run}")
@@ -244,6 +260,40 @@ def train(args):
         if int(ckpt.wait.numpy()) >= args.patience:
             break
     writer.close()
+
+    if not best.latest_checkpoint:
+        raise RuntimeError(f"Training completed without a best checkpoint in {run}")
+    ckpt.restore(best.latest_checkpoint).assert_existing_objects_matched()
+    validation_results = validate_embeddings(
+        model,
+        val_ds,
+        args.validation_margin,
+        args.verification_threshold,
+        seed=args.seed,
+        pairs_per_identity=args.pairs_per_identity,
+    )
+    (run / "validation_results.json").write_text(
+        json.dumps(validation_results, indent=2) + "\n", encoding="utf-8"
+    )
+    if test_ds is not None:
+        test_results = validate_embeddings(
+            model,
+            test_ds,
+            args.validation_margin,
+            validation_results["calibrated_threshold"],
+            seed=args.seed,
+            pairs_per_identity=args.pairs_per_identity,
+        )
+        test_results = {
+            key: value for key, value in test_results.items()
+            if not key.startswith("calibrated_")
+        }
+        test_results["verification_threshold"] = validation_results["calibrated_threshold"]
+        test_results["threshold_source"] = "validation"
+        (run / "test_results.json").write_text(
+            json.dumps(test_results, indent=2) + "\n", encoding="utf-8"
+        )
+    model.save(run / "face_embedding.keras")
     return run
 
 

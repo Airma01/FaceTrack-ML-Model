@@ -10,7 +10,7 @@ import tensorflow as tf
 
 from src.recognition_v2.arcface import ArcFaceHead
 from src.recognition_v2.data import prepare_manifests, read_identity_annotations
-from src.recognition_v2.inference import cosine_similarity
+from src.recognition_v2.inference import FaceRecognizerV2, cosine_similarity
 from src.recognition_v2.model import build_model
 from src.recognition_v2.pipeline import load_manifest, validate_split_manifests
 from src.recognition_v2.train import (
@@ -66,6 +66,30 @@ class RecognitionV2Tests(unittest.TestCase):
             validate_split_manifests(*(root / "out" / f"{split}.csv" for split in ("train", "validation", "test")))
             for mapping in labels_by_split:
                 self.assertEqual(set(mapping.values()), set(range(len(mapping))))
+
+    def test_prepare_manifests_resolves_nested_image_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image_root = root / "outer" / "img_align_celeba" / "img_align_celeba"
+            image_root.mkdir(parents=True)
+            annotations = []
+            for identity in range(1, 7):
+                for sample in range(10):
+                    name = f"{identity:02}_{sample:02}.jpg"
+                    Image.new("RGB", (20, 18), (identity * 20, sample, 90)).save(image_root / name)
+                    annotations.append(f"{name} {identity}\n")
+            identity_file = root / "identity_CelebA.txt"
+            identity_file.write_text("".join(annotations))
+
+            report = prepare_manifests(
+                root / "outer", identity_file, root / "out", target_images=30, seed=19
+            )
+
+            self.assertEqual(report["image_root"], str(image_root))
+            self.assertEqual(sum(report["selected"].values()), 30)
+            validate_split_manifests(
+                *(root / "out" / f"{split}.csv" for split in ("train", "validation", "test"))
+            )
 
     def test_manifest_rejects_identity_leakage(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -138,14 +162,22 @@ class RecognitionV2Tests(unittest.TestCase):
             images = root / "images"
             images.mkdir()
             annotations = []
-            for identity in range(1, 6):
+            for identity in range(1, 8):
                 for sample in range(8):
                     name = f"{identity:02}_{sample:02}.jpg"
                     Image.new("RGB", (112, 112), (identity * 30, sample * 20, 80)).save(images / name)
                     annotations.append(f"{name} {identity}\n")
             annotation_file = root / "identity_CelebA.txt"
             annotation_file.write_text("".join(annotations))
-            prepare_manifests(images, annotation_file, root / "manifests", target_images=20, seed=31)
+            prepare_manifests(
+                images,
+                annotation_file,
+                root / "manifests",
+                target_images=40,
+                seed=31,
+                validation_fraction=0.2,
+                test_fraction=0.3,
+            )
             base = [
                 "--train-manifest", str(root / "manifests/train.csv"),
                 "--validation-manifest", str(root / "manifests/validation.csv"),
@@ -159,6 +191,13 @@ class RecognitionV2Tests(unittest.TestCase):
             history = json.loads((root / "checkpoints/resume-test/history.json").read_text())
             self.assertEqual([row["epoch"] for row in history], [1, 2])
             self.assertTrue((root / "checkpoints/resume-test/latest/ckpt-2.index").is_file())
+            export_path = root / "checkpoints/resume-test/face_embedding.keras"
+            self.assertTrue(export_path.is_file())
+            recognizer = FaceRecognizerV2(export_path)
+            sample_image = tf.zeros((1, 112, 112, 3))
+            self.assertEqual(recognizer.embed(sample_image).shape, (1, 8))
+            self.assertTrue((root / "checkpoints/resume-test/validation_results.json").is_file())
+            self.assertTrue((root / "checkpoints/resume-test/test_results.json").is_file())
 
 
 if __name__ == "__main__":

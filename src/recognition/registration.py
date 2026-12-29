@@ -43,8 +43,11 @@ class IdentityRegistry:
     @staticmethod
     def _fingerprint(checkpoint: str | Path) -> str:
         prefix = Path(checkpoint)
-        paths = sorted(prefix.parent.glob(prefix.name + ".*"))
-        paths = [p for p in paths if p.name.endswith(".index") or ".data-" in p.name]
+        if prefix.suffix.lower() == ".keras":
+            paths = [prefix] if prefix.is_file() else []
+        else:
+            paths = sorted(prefix.parent.glob(prefix.name + ".*"))
+            paths = [p for p in paths if p.name.endswith(".index") or ".data-" in p.name]
         if not paths:
             raise FileNotFoundError(f"Checkpoint files are missing for registry fingerprint: {prefix}")
         digest = hashlib.sha256()

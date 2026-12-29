@@ -15,6 +15,7 @@ import tensorflow as tf
 from src.recognition.arcface import ArcFaceHead
 from src.recognition.dataset import WebFaceRecordDataset, image_split, make_tf_dataset
 from src.recognition.model import build_model
+from src.recognition.models.embedding_model import build_embedding_model
 
 LOG = logging.getLogger("recognition.train")
 
@@ -98,7 +99,10 @@ def train(args) -> Path:
         raise FileExistsError(f"Run directory already exists; choose another --run-name or resume it: {run_dir}")
     run_dir.mkdir(parents=True, exist_ok=True)
     with tf.device(device):
-        model = build_model(args.embedding_dim, args.width, blocks=tuple(args.blocks))
+        if args.backbone == "iresnet50":
+            model = build_embedding_model(args.embedding_dim, input_size=112)
+        else:
+            model = build_model(args.embedding_dim, args.width, blocks=tuple(args.blocks))
         head = ArcFaceHead(len(labels), args.embedding_dim, args.margin, args.scale, name="arcface")
         head(model(tf.zeros((1, 112, 112, 3)), training=False), tf.zeros((1,), tf.int32))
         schedule = tf.keras.optimizers.schedules.ExponentialDecay(args.learning_rate, decay_steps=max(1, int(np.ceil(len(train_indices) / args.batch_size)) * 5), decay_rate=0.5, staircase=True)
@@ -145,6 +149,11 @@ def train(args) -> Path:
         except KeyboardInterrupt:
             LOG.warning("Interrupted; writing latest recovery checkpoint")
             latest_manager.save(checkpoint_number=int(epoch_var.numpy()))
+        latest_model_path = run_dir / "latest" / "latest_model.keras"
+        model.save(latest_model_path)
+        if best_manager.latest_checkpoint:
+            checkpoint.restore(best_manager.latest_checkpoint).expect_partial()
+            model.save(run_dir / "best" / "best_model.keras")
         return run_dir
 
 
@@ -156,6 +165,7 @@ def build_parser():
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--embedding-dim", type=int, default=512)
+    p.add_argument("--backbone", choices=("iresnet50", "legacy"), default="iresnet50", help="IResNet50 from scratch (default) or the preserved legacy residual model")
     p.add_argument("--margin", type=float, default=0.5)
     p.add_argument("--scale", type=float, default=64.0)
     p.add_argument("--width", type=float, default=0.5)

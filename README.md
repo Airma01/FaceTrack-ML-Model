@@ -47,7 +47,11 @@ precision/recall/F1 and saved visualizations, not AP.
 ## Face recognition
 
 Recognition is implemented independently in `src/recognition/` with TensorFlow,
-a custom randomly initialized residual CNN, and ArcFace. It reads the local
+a randomly initialized bottleneck IResNet50 by default, and ArcFace. The
+existing lightweight residual model remains available for legacy checkpoints
+and `--backbone legacy`. An optional RetinaFace alignment path provides
+five-point aligned inputs without changing the existing custom detector. It
+reads the local
 CASIA-WebFace RecordIO data lazily. The training/validation split is
 image-disjoint and retains identities in both sets; it is not an
 identity-disjoint generalization estimate. LFW, CFP, AgeDB, CALFW, and CPLFW
@@ -63,7 +67,9 @@ starting training:
 
 The existing detector supplies bounding boxes but no five-point landmarks.
 `src/recognition/detection_adapter.py` safely crops those boxes and resizes
-them for recognition; this is not landmark alignment. See
+them for recognition; this is not landmark alignment. The optional RetinaFace
+adapter lives in `src/preprocessing/retinaface_detector.py` and uses no
+automatically downloaded weights. See
 [`docs/recognition/README.md`](docs/recognition/README.md) for model, ArcFace,
 training/resume, benchmark evaluation, inference, security, and integration
 details. Synthetic tests verify execution only and do not establish
@@ -75,19 +81,16 @@ real-world recognition accuracy.
 uses a small residual CNN with a 512-value L2-normalized embedding and an
 ArcFace margin head. The detector and the older recognition code are separate.
 
-### Dataset structure and current availability
+### Dataset structure
 
 The preparation command expects the CelebA image directory and the official
 `identity_CelebA.txt` file, whose rows are `image_filename identity_id`. It
 does not use `list_attr_celeba.csv` as identity labels. Current checkout files
 are under `datasets/original/celebA/`; the images are nested at
-`img_align_celeba/img_align_celeba/`. The available `list_eval_partition.csv`
-contains image partitions only. Since `identity_CelebA.txt` is not currently
-present, do not run real identity training until that file is added. The
-CelebA project page says identity annotations are released upon request for
-research purposes; request them from the CUHK Multimedia Laboratory through
-the [official CelebA page](https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html).
-Do not substitute the attribute annotation file.
+`img_align_celeba/img_align_celeba/`, and `identity_CelebA.txt` is in the
+dataset root. If the supplied image directory is an ancestor of the actual
+JPEG directory, preparation resolves it by matching annotation filenames. It
+still verifies every selected image and excludes missing/corrupt files.
 
 ### Local setup and preparation
 
@@ -100,23 +103,24 @@ grep MemTotal /proc/meminfo
 python -c 'import tensorflow as tf; print("GPUs", tf.config.list_physical_devices("GPU"))'
 ```
 
-Prepare exactly 50,000 valid images with a fixed seed and identity-disjoint
-splits:
+Prepare exactly 15,000 valid images with a fixed seed and identity-disjoint
+splits (12,000 train, 1,500 validation, 1,500 test):
 
 ```bash
 python -m src.recognition_v2.data \
-  --images datasets/original/celebA/img_align_celeba/img_align_celeba \
+  --images datasets/original/celebA/img_align_celeba \
   --identity-file datasets/original/celebA/identity_CelebA.txt \
   --output datasets/processed/celeba_recognition_v2 \
-  --target-images 50000 --seed 42
+  --target-images 15000 --seed 42
 ```
 
 The command writes `train.csv`, `validation.csv`, `test.csv`, and
 `dataset_report.json`. Every record contains the image filename, original
 identity, and a zero-based label local to that split. Labels are consistent
 within each split; held-out labels do not refer to training classifier classes.
-The preparer rejects identity overlap and chooses exactly the requested total
-only when all split capacity and per-identity constraints are met. The
+The preparer selects an identity-disjoint subset sized to fit each split quota,
+rejects identity overlap, and chooses exactly the requested total only when
+all split capacity and per-identity constraints are met. The
 pipeline decodes to RGB, resizes to 112×112, scales values to [-1, 1],
 parallelizes decode, batches, and prefetches. `--cache` enables an in-memory
 TensorFlow cache and is off by default. Do not enable it for all 50K images
@@ -124,22 +128,25 @@ unless measured RAM headroom is sufficient.
 
 ### Smoke test and training
 
-After manifests exist, run a short CPU-friendly smoke training run (8-image
-batches, one epoch, up to 64 training images):
+After manifests exist, run the full training workflow (random initialization,
+no pretrained weights; 30 epochs maximum with validation-based early stopping):
 
 ```bash
 python -m src.recognition_v2.train \
   --train-manifest datasets/processed/celeba_recognition_v2/train.csv \
   --validation-manifest datasets/processed/celeba_recognition_v2/validation.csv \
+  --test-manifest datasets/processed/celeba_recognition_v2/test.csv \
   --image-root datasets/original/celebA/img_align_celeba/img_align_celeba \
-  --output checkpoints/recognition_v2 --run-name local-smoke \
-  --batch-size 8 --epochs 1 --max-train-samples 64 --seed 42
+  --output checkpoints/recognition_v2 --run-name celeba-15k \
+  --batch-size 16 --epochs 30 --seed 42
 ```
 
-Remove `--max-train-samples 64`, increase batch size and epochs, and choose a
-new run name for a full training job. `--resume` restores the latest checkpoint
-for that run; `--epochs` is the desired total epoch count. Checkpoints, history,
-and TensorBoard events go under `checkpoints/recognition_v2/<run-name>/`.
+`--resume` restores the latest checkpoint for that run; `--epochs` is the
+desired total epoch count. Checkpoints, history, TensorBoard events, best-model
+validation results, optional held-out test results, and a loadable
+`face_embedding.keras` export go under
+`checkpoints/recognition_v2/<run-name>/`. Test accuracy uses the verification
+threshold calibrated on validation identities, not the test identities.
 Use `tensorboard --logdir checkpoints/recognition_v2` to inspect logs.
 
 Training loss and accuracy are ArcFace identity-classification metrics over
@@ -154,15 +161,15 @@ calibration.
 
 ### Inference
 
-`FaceRecognizerV2` loads the model variables from a TensorFlow checkpoint
-prefix. Pass RGB float images in the same [-1, 1] range and 112×112 format used
-by the pipeline:
+`FaceRecognizerV2` loads either a TensorFlow checkpoint prefix or the exported
+`.keras` embedding model. Pass RGB float images in the same [-1, 1] range and
+112×112 format used by the pipeline:
 
 ```python
 from src.recognition_v2.inference import FaceRecognizerV2
 
 recognizer = FaceRecognizerV2(
-    "checkpoints/recognition_v2/local-smoke/latest/ckpt-1"
+    "checkpoints/recognition_v2/celeba-15k/face_embedding.keras"
 )
 embedding = recognizer.embed(face_rgb_batch)  # shape: (batch, 512)
 result = recognizer.verify(face_a, face_b, threshold=0.4)
