@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, Sequence
+import copy
+import hashlib
 import importlib
 import sys
 
@@ -80,6 +82,8 @@ class RetinaFaceDetector:
         *,
         weights_license_verified: bool = False,
         weights_license_reference: str | None = None,
+        expected_sha256: str | None = None,
+        allow_legacy_pickle: bool = False,
         network: str = "resnet50",
         confidence_threshold: float = 0.5,
         device: str = "cpu",
@@ -88,18 +92,34 @@ class RetinaFaceDetector:
 
         This method never downloads code or weights. Caller must first verify
         the checkpoint's own license; source-code licensing does not establish
-        permission for the weights.
+        permission for the weights. Legacy PyTorch pickle loading is refused
+        unless explicitly enabled with a matching expected SHA-256. Pickle
+        deserialization can execute code, so enable it only for the exact,
+        independently verified checkpoint whose provenance you trust.
         """
         repo = Path(repository_root).expanduser().resolve()
         checkpoint = Path(checkpoint_path).expanduser().resolve()
         if not weights_license_verified or not weights_license_reference:
             raise ValueError("Refusing to load RetinaFace weights without a verified license reference")
+        if allow_legacy_pickle and not expected_sha256:
+            raise ValueError("Legacy pickle loading requires an expected SHA-256")
         if network not in ("resnet50", "mobile0.25"):
             raise ValueError("network must be 'resnet50' or 'mobile0.25'")
         if not (repo / "models" / "retinaface.py").is_file():
             raise FileNotFoundError(f"Expected a Pytorch_Retinaface checkout at {repo}")
         if not checkpoint.is_file():
             raise FileNotFoundError(f"RetinaFace checkpoint not found: {checkpoint}")
+        if expected_sha256 is not None:
+            expected = expected_sha256.strip().lower()
+            if len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected):
+                raise ValueError("expected_sha256 must be a 64-character hexadecimal digest")
+            digest = hashlib.sha256()
+            with checkpoint.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            actual = digest.hexdigest()
+            if actual != expected:
+                raise ValueError(f"RetinaFace checkpoint SHA-256 mismatch: expected {expected}, got {actual}")
         try:
             import torch
         except ImportError as exc:
@@ -108,9 +128,14 @@ class RetinaFaceDetector:
         try:
             cfg_module = importlib.import_module("data")
             model_module = importlib.import_module("models.retinaface")
-            cfg = cfg_module.cfg_re50 if network == "resnet50" else cfg_module.cfg_mnet
+            cfg = copy.deepcopy(cfg_module.cfg_re50 if network == "resnet50" else cfg_module.cfg_mnet)
+            # The upstream constructor otherwise loads an unrelated ImageNet
+            # MobileNet initializer from ./weights before this detector file.
+            cfg["pretrain"] = False
             model = model_module.RetinaFace(cfg=cfg, phase="test")
-            payload = torch.load(str(checkpoint), map_location="cpu", weights_only=True)
+            payload = torch.load(
+                str(checkpoint), map_location="cpu", weights_only=not allow_legacy_pickle
+            )
             state = payload.get("state_dict", payload) if isinstance(payload, dict) else payload
             if not isinstance(state, dict):
                 raise ValueError("Unsupported RetinaFace checkpoint format")

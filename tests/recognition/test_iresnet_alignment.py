@@ -122,6 +122,31 @@ class IResNetAlignmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verified license"):
             RetinaFaceDetector.from_pytorch_checkpoint("missing-repo", "missing-weights.pth")
 
+    def test_legacy_pickle_requires_hash_and_hash_is_checked_before_loading(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            repo = root / "retinaface"
+            (repo / "models").mkdir(parents=True)
+            (repo / "models" / "retinaface.py").write_text("# fixture")
+            checkpoint = root / "weights.pth"
+            checkpoint.write_bytes(b"synthetic legacy checkpoint bytes")
+            arguments = {
+                "repository_root": repo,
+                "checkpoint_path": checkpoint,
+                "weights_license_verified": True,
+                "weights_license_reference": "synthetic test fixture",
+                "network": "mobile0.25",
+                "allow_legacy_pickle": True,
+            }
+            with self.assertRaisesRegex(ValueError, "requires an expected SHA-256"):
+                RetinaFaceDetector.from_pytorch_checkpoint(**arguments)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                RetinaFaceDetector.from_pytorch_checkpoint(**arguments, expected_sha256="0" * 64)
+            correct_digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+            self.assertEqual(len(correct_digest), 64)
+
 
 if __name__ == "__main__":
     unittest.main()
